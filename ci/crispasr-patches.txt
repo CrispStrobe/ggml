@@ -115,6 +115,11 @@
 1	src/ggml.c	GGML_GLU_OP_COUNT == 8
 1	src/ggml-cpu/ops.cpp	ggml_compute_forward_siglu
 
+# --- Metal SIGLU and CPU execution paths ----------------------------------
+1	src/ggml-metal/kernels/unary.metal	kernel_siglu
+1	src/ggml-cpu/ggml-cpu.c	GGML_CPU_TINY_OP_MAX
+1	src/ggml-cpu/arch/x86/repack.cpp	q8_0_4x8_dot4
+
 # --- scheduler: src-rewire mutation log (restore on exit, re-apply on replay)
 # split_graph rewires node->src[j] to per-backend input copies. We record every
 # rewire, restore the user's graph on EVERY exit of compute_splits (3 call
