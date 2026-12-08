@@ -1063,6 +1063,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+// CrispASR patch: CRISPASR_METAL_Q8_0_NSG={1,2,4,8} overrides the simdgroups per threadgroup of the Q8_0 mat-vec
+// kernels (default N_SG_Q8_0). Measurement knob: the threadgroup's simdgroups split each row's blocks, so another
+// value changes the summation order (not bit-identical) and on an M1 every value tried was slower than the default.
+// Unset or any other value: N_SG_Q8_0, unchanged. (N_R0_Q8_0 is a template parameter of the kernel, not a knob.)
+static int ggml_metal_q8_0_nsg(void) {
+    static const int nsg = [] {
+        const char * v = getenv("CRISPASR_METAL_Q8_0_NSG");
+        const int n = v ? atoi(v) : 0;
+        return (n == 1 || n == 2 || n == 4 || n == 8) ? n : N_SG_Q8_0;
+    }();
+    return nsg;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1134,7 +1147,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                nsg = ggml_metal_q8_0_nsg();
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
@@ -1429,7 +1442,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                nsg = ggml_metal_q8_0_nsg();
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
