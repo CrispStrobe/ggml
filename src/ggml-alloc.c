@@ -1093,6 +1093,17 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    // a buffer is missing when the last reserve failed to allocate it (or was a
+    // size-only reserve): the recorded assignments then point into no memory
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] == NULL) {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: buffer %d is not allocated\n", __func__, i);
+#endif
+            return true;
+        }
+    }
+
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
