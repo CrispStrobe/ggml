@@ -1745,6 +1745,14 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     if (!is_mul_mat && !is_mul_mat_id) {
         return false;
     }
+    // Strict-F32 replay (GGML_PREC_F32) keeps quantized weights on the
+    // dequantize-to-F32 cuBLAS path; do not fuse them into quantized
+    // mul_mat_q kernels that quantize the activations.
+    if (is_mul_mat && ggml_is_quantized(ffn_up->src[0]->type) &&
+        ((ggml_prec) ggml_get_op_params_i32(ffn_up, 0) == GGML_PREC_F32 ||
+         (ggml_prec) ggml_get_op_params_i32(ffn_gate, 0) == GGML_PREC_F32)) {
+        return false;
+    }
 
     const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
     const ggml_tensor * ffn_up_bias_src   = has_scale ? ffn_up_scale   : ffn_up;
@@ -1846,6 +1854,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    if ((ggml_prec) ggml_get_op_params_i32(tensor, 0) == GGML_PREC_F32) {
+        return false;
+    }
+
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
@@ -1890,6 +1902,15 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // Strict-F32 replay of quantized weights: dequantize to F32 and multiply
+    // via F32 cuBLAS instead of MMVF/MMVQ/MMQ, which quantize the F32
+    // activations (Q8_0/Q8_K). ggml_cuda_mul_mat_cublas already converts a
+    // quantized src0 to F32 for compute_type=GGML_TYPE_F32.
+    if ((ggml_prec) ggml_get_op_params_i32(dst, 0) == GGML_PREC_F32 && ggml_is_quantized(src0->type)) {
+        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return;
+    }
 
     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
