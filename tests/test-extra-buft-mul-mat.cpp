@@ -56,6 +56,9 @@ static std::vector<float> mul_mat(ggml_backend_t cpu, ggml_backend_buffer_type_t
     return out;
 }
 
+// more than one step of the kernels that work through a row in steps
+static const int64_t width = 1280;
+
 int main() {
     ggml_backend_t     cpu = ggml_backend_cpu_init();
     ggml_backend_dev_t dev = ggml_backend_get_device(cpu);
@@ -66,13 +69,13 @@ int main() {
     int failed = 0;
     for (; bufts && *bufts; bufts++) {
         int run = 0, skipped = 0;
-        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_F16 }) {
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_Q6_K, GGML_TYPE_F16 }) {
             for (int64_t matrices : { 1, 3 }) {
                 ggml_context * ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
-                ggml_tensor *  w   = ggml_new_tensor_3d(ctx, type, 512, 64, matrices);
+                ggml_tensor *  w   = ggml_new_tensor_3d(ctx, type, width, 64, matrices);
                 const std::vector<float> wf = values(ggml_nelements(w), 1);
                 std::vector<uint8_t>     weights(ggml_nbytes(w));
-                ggml_quantize_chunk(type, wf.data(), weights.data(), 0, 64 * matrices, 512, nullptr);
+                ggml_quantize_chunk(type, wf.data(), weights.data(), 0, 64 * matrices, width, nullptr);
 
                 for (int n_threads : { 1, 3 }) {
                     ggml_backend_cpu_set_n_threads(cpu, n_threads);
@@ -80,7 +83,7 @@ int main() {
                         if (s.batch2 % matrices) {
                             continue;
                         }
-                        const std::vector<float> x = values(512 * s.rows * s.batch2 * s.batch3, 9);
+                        const std::vector<float> x = values(width * s.rows * s.batch2 * s.batch3, 9);
                         const std::vector<float> b = mul_mat(cpu, *bufts, w, weights, x, s);
                         if (b.empty()) {
                             skipped++;
