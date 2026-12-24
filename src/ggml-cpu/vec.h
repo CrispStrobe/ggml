@@ -994,6 +994,14 @@ static const float GELU_QUICK_COEF = -1.702f;
 static const float SQRT_2_OVER_PI  = 0.79788456080286535587989211986876f;
 static const float SQRT_2_INV      = 0.70710678118654752440084436210484f;
 
+// erfc(z) = t*exp(-z*z + P(t)) with t = 1/(1 + z/2), z >= 0, relative error below 1.2e-7.
+// Coefficients of P, highest power first (Numerical Recipes, erfcc).
+static const float GGML_ERFC_COEF[10] = {
+    0.17087277f, -0.82215223f, 1.48851587f, -1.13520398f, 0.27886807f, -0.18628806f, 0.09678418f, 0.37409196f, 1.00002368f, -1.26551223f,
+};
+// The vector versions below compute gelu(x) = max(x, 0) - 0.5*|x|*erfc(|x|/sqrt(2)): same function as
+// 0.5*x*(1 + erf(x/sqrt(2))), without the cancellation at negative x. Beyond |x| = 13 erfc is 0 in f32.
+
 inline static float ggml_gelu_f32(float x) {
     return 0.5f*x*(1.0f + tanhf(SQRT_2_OVER_PI*x*(1.0f + GELU_COEF_A*x*x)));
 }
@@ -1049,12 +1057,7 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
 }
 #endif
 
-inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
-    for (int i = 0; i < n; ++i) {
-        float xi = x[i];
-        y[i] = 0.5f*xi*(1.0f + erff(xi*SQRT_2_INV));
-    }
-}
+void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x);
 
 inline static float ggml_gelu_quick_f32(float x) {
     return x*(1.0f/(1.0f+expf(GELU_QUICK_COEF*x)));
@@ -1221,6 +1224,19 @@ inline static float32x4_t ggml_v_gelu_quick(float32x4_t x) {
     return vdivq_f32(x, vaddq_f32(one, exp_cx));
 }
 
+// exact gelu, see GGML_ERFC_COEF
+inline static float32x4_t ggml_v_gelu_erf(float32x4_t x) {
+    const float32x4_t a = vminq_f32(vdupq_n_f32(13.0f), vabsq_f32(x));
+    const float32x4_t h = vmulq_f32(a, vdupq_n_f32(0.5f));
+    const float32x4_t t = vdivq_f32(vdupq_n_f32(1.0f), vfmaq_f32(vdupq_n_f32(1.0f), a, vdupq_n_f32(0.5f*SQRT_2_INV)));
+    float32x4_t p = vdupq_n_f32(GGML_ERFC_COEF[0]);
+    for (int i = 1; i < 10; ++i) {
+        p = vfmaq_f32(vdupq_n_f32(GGML_ERFC_COEF[i]), p, t);
+    }
+    const float32x4_t erfc = vmulq_f32(t, ggml_v_expf(vfmsq_f32(p, h, a)));
+    return vfmsq_f32(vmaxq_f32(x, vdupq_n_f32(0.0f)), h, erfc);
+}
+
 #elif defined(__AVX512F__) && defined(__AVX512DQ__)
 
 // adapted from arm limited optimized routine
@@ -1269,6 +1285,19 @@ inline static __m512 ggml_v_gelu_quick(__m512 x) {
     const __m512 one = _mm512_set1_ps(1);
     const __m512 exp_cx = ggml_v_expf(_mm512_mul_ps(x, _mm512_set1_ps(GELU_QUICK_COEF)));
     return _mm512_div_ps(x, _mm512_add_ps(one, exp_cx));
+}
+
+// exact gelu, see GGML_ERFC_COEF
+inline static __m512 ggml_v_gelu_erf(__m512 x) {
+    const __m512 a = _mm512_min_ps(_mm512_set1_ps(13.0f), _mm512_abs_ps(x));
+    const __m512 h = _mm512_mul_ps(a, _mm512_set1_ps(0.5f));
+    const __m512 t = _mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_fmadd_ps(a, _mm512_set1_ps(0.5f*SQRT_2_INV), _mm512_set1_ps(1.0f)));
+    __m512 p = _mm512_set1_ps(GGML_ERFC_COEF[0]);
+    for (int i = 1; i < 10; ++i) {
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(GGML_ERFC_COEF[i]));
+    }
+    const __m512 erfc = _mm512_mul_ps(t, ggml_v_expf(_mm512_fnmadd_ps(h, a, p)));
+    return _mm512_fnmadd_ps(h, erfc, _mm512_max_ps(x, _mm512_setzero_ps()));
 }
 
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -1333,6 +1362,19 @@ inline static __m256 ggml_v_gelu_quick(__m256 x) {
     return _mm256_div_ps(x, _mm256_add_ps(one, exp_cx));
 }
 
+// exact gelu, see GGML_ERFC_COEF
+inline static __m256 ggml_v_gelu_erf(__m256 x) {
+    const __m256 a = _mm256_min_ps(_mm256_set1_ps(13.0f), _mm256_andnot_ps(_mm256_set1_ps(-0.f), x));
+    const __m256 h = _mm256_mul_ps(a, _mm256_set1_ps(0.5f));
+    const __m256 t = _mm256_div_ps(_mm256_set1_ps(1.0f), _mm256_fmadd_ps(a, _mm256_set1_ps(0.5f*SQRT_2_INV), _mm256_set1_ps(1.0f)));
+    __m256 p = _mm256_set1_ps(GGML_ERFC_COEF[0]);
+    for (int i = 1; i < 10; ++i) {
+        p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(GGML_ERFC_COEF[i]));
+    }
+    const __m256 erfc = _mm256_mul_ps(t, ggml_v_expf(_mm256_fnmadd_ps(h, a, p)));
+    return _mm256_fnmadd_ps(h, erfc, _mm256_max_ps(x, _mm256_setzero_ps()));
+}
+
 #elif defined(__SSE2__) // __AVX2__ / __ARM_NEON
 
 #if defined(__FMA__)
@@ -1392,6 +1434,19 @@ inline static __m128 ggml_v_gelu_quick(__m128 x) {
     const __m128 one = _mm_set1_ps(1);
     const __m128 exp_cx = ggml_v_expf(_mm_mul_ps(x, _mm_set1_ps(GELU_QUICK_COEF)));
     return _mm_div_ps(x, _mm_add_ps(one, exp_cx));
+}
+
+// exact gelu, see GGML_ERFC_COEF
+inline static __m128 ggml_v_gelu_erf(__m128 x) {
+    const __m128 a = _mm_min_ps(_mm_set1_ps(13.0f), _mm_andnot_ps(_mm_set1_ps(-0.f), x));
+    const __m128 h = _mm_mul_ps(a, _mm_set1_ps(0.5f));
+    const __m128 t = _mm_div_ps(_mm_set1_ps(1.0f), MADD128(a, _mm_set1_ps(0.5f*SQRT_2_INV), _mm_set1_ps(1.0f)));
+    __m128 p = _mm_set1_ps(GGML_ERFC_COEF[0]);
+    for (int i = 1; i < 10; ++i) {
+        p = MADD128(p, t, _mm_set1_ps(GGML_ERFC_COEF[i]));
+    }
+    const __m128 erfc = _mm_mul_ps(t, ggml_v_expf(NMADD128(h, a, p)));
+    return NMADD128(h, erfc, _mm_max_ps(x, _mm_setzero_ps()));
 }
 
 #elif defined(__VXE__) || defined(__VXE2__)
@@ -1634,12 +1689,7 @@ inline static void ggml_vec_swiglu_bf16(const int n, ggml_bf16_t * y, const ggml
     }
 }
 
-inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
-    for (int i = 0; i < n; ++i) {
-        float xi = x[i];
-        y[i] = 0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * g[i];
-    }
-}
+void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g);
 
 inline static void ggml_vec_geglu_erf_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
     for (int i = 0; i < n; ++i) {
