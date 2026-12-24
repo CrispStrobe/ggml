@@ -5208,7 +5208,8 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            if (op->src[1]->type == GGML_TYPE_F32) {
+            // forward_mul_mat() takes at most 3D activations
+            if (op->src[1]->type == GGML_TYPE_F32 && op->src[1]->ne[3] == 1) {
                 return true;
             }
             //if (op->src[1]->type == GGML_TYPE_Q8_0) {
