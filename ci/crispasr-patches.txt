@@ -147,3 +147,21 @@
 # CUDA installs (redist component sets in CI/release, Windows and Linux) lack
 # the header; fall back to the four declarations it needs.
 1	src/ggml-cuda/ggml-cuda.cu	!__has_include(<nvml.h>)
+
+# --- AMX: batched input ----------------------------------------------------
+# Upstream offsets the weight matrix by batch and adds byte offsets to float
+# pointers, so [width, rows, batch] input reads and writes out of bounds.
+# tests/test-extra-buft-mul-mat.cpp crashes without the fix.
+1	src/ggml-cpu/amx/amx.cpp	src0->ne[2] != 1 || src0->ne[3] != 1
+1	src/ggml-cpu/amx/mmq.cpp	(char *)dst->data + dst_offset
+2	src/ggml-cpu/amx/mmq.cpp	(char *) dst->data + dst_offset
+1	src/ggml-cpu/repack.cpp	op->src[1]->ne[3] == 1
+
+# --- x86: VNNI repack kernels chosen at run time, vectorized exact GELU -----
+# A new public function in arch/x86/repack.cpp needs GGML_REPACK_X86_DISPATCH and
+# a line in repack-variants.h, or VNNI CPUs silently keep the AVX2 kernel.
+14	src/ggml-cpu/arch/x86/repack.cpp	GGML_REPACK_X86_DISPATCH(
+1	src/ggml-cpu/arch/x86/repack.cpp	gemm_q8_0_4x8x2(nb
+1	src/ggml-cpu/CMakeLists.txt	arch/x86/repack-avx512vnni.cpp
+1	src/ggml-cpu/arch/x86/repack-variants.h	ggml_repack_x86_level
+2	src/ggml-cpu/vec.cpp	ggml_v_gelu_erf(
