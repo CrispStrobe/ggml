@@ -152,6 +152,13 @@
 # Results do not change when one of these is lost, only the speed does.
 2	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (tinyBLAS leftover rows)
 3	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (q8_0/q4_0 panels)
+1	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (sgemm variants)
+1	src/ggml-cpu/CMakeLists.txt	ggml-cpu/llamafile/sgemm-avx512vnni.cpp
+2	src/ggml-cpu/tiled/tiled.cpp	CrispASR patch (tiled variants)
+1	src/ggml-cpu/tiled/tiled-kernel.cpp	CrispASR patch (tiled AVX-VNNI)
+3	src/ggml-cpu/tiled/tiled-kernel.cpp	tiled_run_microtile_vnni256
+1	src/ggml-cpu/CMakeLists.txt	ggml-cpu/tiled/tiled-avx512vnni.cpp
+1	src/ggml-cpu/arch/x86/quants.c	CrispASR patch (vectorized q8_K)
 2	src/ggml-cpu/ops.cpp	CrispASR patch (blocked transposed copy)
 1	src/ggml-cpu/ops.cpp	CrispASR patch (im2col by rows)
 2	src/ggml-cpu/ops.cpp	CrispASR patch (threaded conv_transpose_1d setup)

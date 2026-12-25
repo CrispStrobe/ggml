@@ -48,6 +48,11 @@
 #pragma GCC diagnostic ignored "-Wignored-attributes"
 #endif
 
+#if defined(GGML_REPACK_X86_VARIANT) || defined(GGML_REPACK_X86_VARIANTS)
+#include "ggml.h"
+#include "../arch/x86/repack-variants.h" // before the declaration in sgemm.h, which it renames
+#endif
+
 #include "sgemm.h"
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
@@ -4598,6 +4603,16 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 #if !defined(__MMA__)
     if (n < 2)
         return false;
+#endif
+
+    // CrispASR patch (sgemm variants) — MUST RE-APPLY after ggml bump.
+    // AVX2 builds contain this file for CPUs with VNNI too, see repack-variants.h.
+#if defined(GGML_REPACK_X86_VARIANTS)
+    switch (ggml_repack_x86_level()) {
+        case 2: return llamafile_sgemm_avx512vnni(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
+        case 1: return llamafile_sgemm_avxvnni(params, m, n, k, A, lda, B, ldb, C, ldc, Atype, Btype, Ctype);
+        default: break;
+    }
 #endif
 
     if (Ctype != GGML_TYPE_F32)
