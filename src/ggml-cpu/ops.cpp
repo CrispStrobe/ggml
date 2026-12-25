@@ -324,6 +324,28 @@ static void ggml_compute_forward_dup_to_q(
 }
 
 // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
+// CrispASR patch (blocked transposed copy) — MUST RE-APPLY after ggml bump.
+// Rows [r0, r1) of a dense destination, n elements each, from a source whose elements are nb0 bytes apart along
+// a row and nb1 bytes apart between rows. One element at a time across a transposed source touches a new cache
+// line per element; in blocks, each line is used for a whole block of rows.
+template <typename T>
+static void ggml_dup_strided_plane(T * dst, const char * src, int64_t n, int64_t r0, int64_t r1, size_t nb0, size_t nb1) {
+    constexpr int64_t B = 16;
+    for (int64_t r = r0; r < r1; r += B) {
+        const int64_t re = MIN(r + B, r1);
+        for (int64_t i = 0; i < n; i += B) {
+            const int64_t ie = MIN(i + B, n);
+            for (int64_t y = r; y < re; y++) {
+                T *          d = dst + y * n;
+                const char * p = src + y * nb1;
+                for (int64_t x = i; x < ie; x++) {
+                    d[x] = *(const T *) (p + x * nb0);
+                }
+            }
+        }
+    }
+}
+
 static void ggml_compute_forward_dup_bytes(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -397,7 +419,21 @@ static void ggml_compute_forward_dup_bytes(
                 }
             }
         } else {
-            //printf("%s: this is not optimal - fix me\n", __func__);
+            // CrispASR patch (blocked transposed copy) — MUST RE-APPLY after ggml bump.
+            if (type_size == 4 || type_size == 2) {
+                for (int64_t i03 = 0; i03 < ne03; i03++) {
+                    for (int64_t i02 = 0; i02 < ne02; i02++) {
+                        const char * src = (const char *) src0->data + i02*nb02 + i03*nb03;
+                        char *       out = dst_ptr + (i03*ne02 + i02) * ne01 * rs;
+                        if (type_size == 4) {
+                            ggml_dup_strided_plane((uint32_t *) out, src, ne00, ir0, ir1, nb00, nb01);
+                        } else {
+                            ggml_dup_strided_plane((uint16_t *) out, src, ne00, ir0, ir1, nb00, nb01);
+                        }
+                    }
+                }
+                return;
+            }
 
             for (int64_t i03 = 0; i03 < ne03; i03++) {
                 for (int64_t i02 = 0; i02 < ne02; i02++) {
@@ -6909,8 +6945,6 @@ static void ggml_compute_forward_conv_transpose_1d_f16_f32(
     GGML_ASSERT(nb10 == sizeof(float));
 
     if (ith == 0) {
-        memset(params->wdata, 0, params->wsize);
-
         // permute source data (src1) from (L x Cin) to (Cin x L)
         {
             float * const wdata = (float *) params->wdata + 0;
@@ -6920,21 +6954,6 @@ static void ggml_compute_forward_conv_transpose_1d_f16_f32(
                 const float * const src = (float *)((char *) src1->data + i11*nb11);
                 for (int64_t i10 = 0; i10 < ne10; i10++) {
                     dst_data[i10*ne11 + i11] = src[i10];
-                }
-            }
-        }
-
-        // permute kernel data (src0) from (K x Cout x Cin) to (Cin x K x Cout)
-        {
-            ggml_fp16_t * const wdata = (ggml_fp16_t *)((char *) params->wdata + ne10*ne11*sizeof(float));
-
-            for (int64_t i02 = 0; i02 < ne02; i02++) {
-                for (int64_t i01 = 0; i01 < ne01; i01++) {
-                    const ggml_fp16_t * const src = (ggml_fp16_t *)((char *) src0->data + i02*nb02 + i01*nb01);
-                    ggml_fp16_t * dst_data = wdata + i01*ne00*ne02;
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        dst_data[i00*ne02 + i02] = src[i00];
-                    }
                 }
             }
         }
@@ -6958,6 +6977,19 @@ static void ggml_compute_forward_conv_transpose_1d_f16_f32(
 
     float * const wdata_src = (float *) params->wdata + 0;
     ggml_fp16_t * const wdata_kernel = (ggml_fp16_t *)((char *) params->wdata + ne10*ne11*sizeof(float));
+
+    // CrispASR patch (threaded conv_transpose_1d setup) — MUST RE-APPLY after ggml bump.
+    // permute kernel data (src0) from (K x Cout x Cin) to (Cin x K x Cout): each thread the rows it
+    // reads below, where upstream has the first thread do all of them while the others wait
+    for (int64_t i02 = 0; i02 < ne02; i02++) {
+        for (int64_t i01 = ir0; i01 < ir1; i01++) {
+            const ggml_fp16_t * const src = (ggml_fp16_t *)((char *) src0->data + i02*nb02 + i01*nb01);
+            ggml_fp16_t * dst_data = wdata_kernel + i01*ne00*ne02;
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                dst_data[i00*ne02 + i02] = src[i00];
+            }
+        }
+    }
 
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * dst_data = (float *)((char *) dst->data + i1*nb1);
@@ -6997,23 +7029,6 @@ static void ggml_compute_forward_conv_transpose_1d_f32(
     GGML_ASSERT(nb10 == sizeof(float));
 
     if (ith == 0) {
-        memset(params->wdata, 0, params->wsize);
-
-        // prepare kernel data (src0) from (K x Cout x Cin) to (Cin x K x Cout)
-        {
-            float * const wdata = (float *) params->wdata + 0;
-
-            for (int64_t i02 = 0; i02 < ne02; i02++) {
-                for (int64_t i01 = 0; i01 < ne01; i01++) {
-                    const float * const src = (float *)((char *) src0->data + i02*nb02 + i01*nb01);
-                    float * dst_data = wdata + i01*ne00*ne02;
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        dst_data[i00*ne02 + i02] = src[i00];
-                    }
-                }
-            }
-        }
-
         // prepare source data (src1)
         {
             float * const wdata = (float *) params->wdata + nk;
@@ -7046,6 +7061,18 @@ static void ggml_compute_forward_conv_transpose_1d_f32(
 
     float * const wdata     = (float *) params->wdata + 0;
     float * const wdata_src = wdata + nk;
+
+    // CrispASR patch (threaded conv_transpose_1d setup) — MUST RE-APPLY after ggml bump.
+    // prepare kernel data (src0) from (K x Cout x Cin) to (Cin x K x Cout), each thread its own rows
+    for (int64_t i02 = 0; i02 < ne02; i02++) {
+        for (int64_t i01 = ir0; i01 < ir1; i01++) {
+            const float * const src = (float *)((char *) src0->data + i02*nb02 + i01*nb01);
+            float * dst_data = wdata + i01*ne00*ne02;
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                dst_data[i00*ne02 + i02] = src[i00];
+            }
+        }
+    }
 
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * dst_data = (float *)((char *) dst->data + i1*nb1);
@@ -7288,26 +7315,45 @@ static void ggml_compute_forward_im2col_f32(
     {
         float * const wdata = (float *) dst->data;
 
+        // CrispASR patch (im2col by rows) — MUST RE-APPLY after ggml bump.
+        // Each thread fills whole rows of the result (upstream: every nth channel of each row), and the kernel
+        // positions inside the input are worked out once per row instead of once per element.
+        const int64_t rows = OH * OW;
+        const int64_t r0   = rows * ith / nth;
+        const int64_t r1   = rows * (ith + 1) / nth;
+
         for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+            for (int64_t r = r0; r < r1; r++) {
+                const int64_t ioh = r / OW;
+                const int64_t iow = r % OW;
+                const int64_t x0  = iow*s0 - p0; // input column of kernel position 0
 
-                        // micro kernel
-                        float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+                // kernel positions [k0, k1) lie inside the input
+                const int64_t k0 = x0 >= 0 ? 0 : MIN(KW, (-x0 + d0 - 1) / d0);
+                const int64_t k1 = x0 >= IW ? k0 : MAX(k0, MIN(KW, (IW - 1 - x0) / d0 + 1));
 
-                        for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
+                float * dst_data = wdata + (in*rows + r)*(IC*KH*KW); // [IC, KH, KW]
+
+                for (int64_t iic = 0; iic < IC; iic++) {
+                    const float * const src_data = (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+
+                    for (int64_t ikh = 0; ikh < KH; ikh++, dst_data += KW) {
+                        const int64_t iih = ioh*s1 + ikh*d1 - p1;
+                        if (iih < 0 || iih >= IH) {
                             for (int64_t ikw = 0; ikw < KW; ikw++) {
-                                const int64_t iiw = iow*s0 + ikw*d0 - p0;
-                                const int64_t iih = ioh*s1 + ikh*d1 - p1;
-
-                                if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
-                                } else {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*IW + iiw]);
-                                }
+                                dst_data[ikw] = 0;
                             }
+                            continue;
+                        }
+                        const float * const src_row = src_data + iih*IW + x0;
+                        for (int64_t ikw = 0; ikw < k0; ikw++) {
+                            dst_data[ikw] = 0;
+                        }
+                        for (int64_t ikw = k0; ikw < k1; ikw++) {
+                            dst_data[ikw] = src_row[ikw*d0];
+                        }
+                        for (int64_t ikw = k1; ikw < KW; ikw++) {
+                            dst_data[ikw] = 0;
                         }
                     }
                 }

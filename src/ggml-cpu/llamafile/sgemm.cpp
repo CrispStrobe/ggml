@@ -610,10 +610,41 @@ class tinyBLAS {
             return true;
         }
 #endif
+        // CrispASR patch (tinyBLAS leftover rows) — MUST RE-APPLY after ggml bump.
+        // Upstream gives up on the whole product when m is not a multiple of 4, and the dot-product path
+        // that takes over is about three times slower. A convolution has one row per output sample, so any
+        // length that is not a multiple of 4 paid that. Do the multiple of 4 here, then the last 1-3 rows.
+        if (m > 4) {
+            const int64_t rest = m % 4;
+            if (!matmul(m - rest, n)) {
+                return false;
+            }
+            switch (rest) {
+                case 1: leftover_rows<1>(m - 1, n); break;
+                case 2: leftover_rows<2>(m - 2, n); break;
+                case 3: leftover_rows<3>(m - 3, n); break;
+            }
+            return true;
+        }
         return false;
     }
 
   private:
+    // CrispASR patch (tinyBLAS leftover rows): RM rows from ii on, the columns shared between the threads.
+    // No barrier is needed here: whatever runs next starts with one.
+    template <int RM>
+    NOINLINE void leftover_rows(int64_t ii, int64_t n) {
+        constexpr int RN = 4;
+        int64_t       jj = n * params->ith / params->nth;
+        const int64_t j1 = n * (params->ith + 1) / params->nth;
+        for (; jj + RN <= j1; jj += RN) {
+            gemm_bloc<RM, RN>(ii, jj);
+        }
+        for (; jj < j1; ++jj) {
+            gemm_bloc<RM, 1>(ii, jj);
+        }
+    }
+
     template <int RM, int RN, int BM>
     inline void mnpack(int64_t m, int64_t n, int64_t SIZE_N, int64_t BN) {
         if (SIZE_N == RN) {

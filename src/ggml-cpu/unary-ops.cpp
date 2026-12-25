@@ -107,6 +107,75 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
     }
 }
 
+// CrispASR patch (vectorized sin/cos) — MUST RE-APPLY after ggml bump.
+//
+// Vocoders with Snake activations call this per sample and channel. Evaluated in double, so that the result
+// rounds as the exact value does, and without branches or calls, so that compilers vectorize it: with k the
+// nearest multiple of pi, sin(x) = (-1)^k sin(x - k pi) and a Taylor series on [-pi/2, pi/2], good to 1e-11.
+// cos(x) is the same around the odd multiples of pi/2.
+static constexpr int   VEC_SINCOS_BLOCK = 16;
+static constexpr float VEC_SINCOS_MAX   = 1e5f; // beyond, reduction loses digits: left to the C library
+
+template <bool is_cos>
+static inline void vec_sincos_block(float * GGML_RESTRICT y, const float * GGML_RESTRICT x) {
+    constexpr double inv_pi = 0.31830988618379067154;
+    constexpr double pi_hi  = 3.1415926535846666; // 36 bits: m * pi_hi is exact
+    constexpr double pi_lo  = 5.126688303189038e-12;
+    for (int i = 0; i < VEC_SINCOS_BLOCK; i++) {
+        const double  v = x[i];
+        const double  q = is_cos ? v * inv_pi - 0.5 : v * inv_pi;
+        const int32_t k = (int32_t) (q + (q < 0.0 ? -0.5 : 0.5));
+        const double  m = is_cos ? k + 0.5 : (double) k;
+        const double  r = (v - m * pi_hi) - m * pi_lo;
+        const double  t = r * r;
+        double p = -7.6471637318198164759e-13;
+        p = p * t + 1.6059043836821614599e-10;
+        p = p * t - 2.5052108385441718775e-08;
+        p = p * t + 2.7557319223985890653e-06;
+        p = p * t - 1.9841269841269841270e-04;
+        p = p * t + 8.3333333333333333333e-03;
+        p = p * t - 1.6666666666666666667e-01;
+        const double sign = (double) (is_cos ? 2 * (k & 1) - 1 : 1 - 2 * (k & 1));
+        y[i] = (float) (sign * (r + r * t * p));
+    }
+}
+
+template <bool is_cos>
+static void vec_sincos_f32(int64_t n, float * y, const float * x) {
+    constexpr int B = VEC_SINCOS_BLOCK;
+    for (int64_t i = 0; i < n; i += B) {
+        float in[B] = {}, out[B];
+        const int m = (int) (n - i < B ? n - i : B);
+        for (int j = 0; j < m; j++) {
+            in[j] = x[i + j];
+        }
+        int inside = 0;
+        for (int j = 0; j < B; j++) {
+            inside += in[j] >= -VEC_SINCOS_MAX && in[j] <= VEC_SINCOS_MAX; // false for NaN
+        }
+        if (inside == B) {
+            vec_sincos_block<is_cos>(out, in);
+        } else {
+            for (int j = 0; j < B; j++) {
+                out[j] = is_cos ? cosf(in[j]) : sinf(in[j]);
+            }
+        }
+        for (int j = 0; j < m; j++) {
+            y[i + j] = out[j];
+        }
+    }
+}
+
+template <>
+inline void vec_unary_op<op_sin, float, float>(int64_t n, float * y, const float * x) {
+    vec_sincos_f32<false>(n, y, x);
+}
+
+template <>
+inline void vec_unary_op<op_cos, float, float>(int64_t n, float * y, const float * x) {
+    vec_sincos_f32<true>(n, y, x);
+}
+
 template <float (*op)(float), typename src0_t, typename dst_t>
 static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
