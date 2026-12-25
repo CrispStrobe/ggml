@@ -53,8 +53,6 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-#else
-#include <cpuid.h>
 #endif
 
 // 2: AVX-512 with VNNI, 1: AVX-VNNI, 0: neither, or the OS does not save the registers.
@@ -65,7 +63,8 @@ static int ggml_repack_x86_detect() {
 #if defined(_MSC_VER)
         __cpuidex((int *) r, (int) leaf, (int) sub);
 #else
-        __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+        // not <cpuid.h>: its macros break the <intrin.h> of MinGW
+        __asm__ __volatile__("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "0"(leaf), "2"(sub));
 #endif
     };
     cpuid(0, 0);

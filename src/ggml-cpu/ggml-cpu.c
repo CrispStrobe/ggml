@@ -192,6 +192,13 @@ static int sched_yield (void) {
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sched.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#if defined(SYS_futex)
+#define GGML_BARRIER_FUTEX // see ggml_barrier()
+#endif
+#endif
 #if defined(__FreeBSD__)
 #include <pthread_np.h>
 #endif
@@ -500,6 +507,7 @@ struct ggml_threadpool {
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
+    atomic_int n_barrier_sleep; // threads asleep in ggml_barrier()
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
     // these are atomic as an annotation for thread-sanitizer
@@ -584,13 +592,29 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+#if defined(GGML_BARRIER_FUTEX)
+#define GGML_BARRIER_SPIN 2000 // 10 to 100 us, depending on the CPU
+
+// Sleep until n_barrier_passed is no longer old. Can return early.
+static void ggml_barrier_sleep(struct ggml_threadpool * tp, int old) {
+    atomic_fetch_add_explicit(&tp->n_barrier_sleep, 1, memory_order_seq_cst);
+    // the kernel compares the value again, so a wake-up in between is not lost
+    syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAIT_PRIVATE, old, NULL, NULL, 0);
+    atomic_fetch_sub_explicit(&tp->n_barrier_sleep, 1, memory_order_relaxed);
+}
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
     }
 
-#ifdef GGML_USE_OPENMP
+    // CrispASR patch (barrier sleeps) — MUST RE-APPLY after ggml bump.
+    // "omp barrier" spins for milliseconds before it sleeps. If the thread it waits for has no core, because another
+    // process computes too, every node can cost that much: two commands at once took 20 times as long as one. On
+    // Linux this barrier therefore serves builds with OpenMP too, and sleeps after a short time.
+#if defined(GGML_USE_OPENMP) && !defined(GGML_BARRIER_FUTEX)
     #pragma omp barrier
 #else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
@@ -604,11 +628,25 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 
         // exit barrier (full seq-cst fence)
         atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
+#if defined(GGML_BARRIER_FUTEX)
+        if (atomic_load_explicit(&tp->n_barrier_sleep, memory_order_seq_cst) > 0) {
+            syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        }
+#endif
         return;
     }
 
     // wait for other threads
+#if defined(GGML_BARRIER_FUTEX)
+    int n_spin = 0;
+#endif
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+#if defined(GGML_BARRIER_FUTEX)
+        if (n_spin++ >= GGML_BARRIER_SPIN) {
+            ggml_barrier_sleep(tp, n_passed);
+            continue;
+        }
+#endif
         ggml_thread_cpu_relax();
     }
 
@@ -3475,6 +3513,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
+        threadpool->n_barrier_sleep  = 0;
         threadpool->current_chunk    = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
@@ -3571,12 +3610,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
-            #pragma omp single
-            {
-                // update the number of threads from the actual number of threads that we got from OpenMP
-                n_threads = omp_get_num_threads();
-                atomic_store_explicit(&threadpool->n_graph, n_threads, memory_order_relaxed);
-            }
+            // update the number of threads from the actual number of threads that we got from OpenMP
+            // CrispASR patch (barrier sleeps): every thread stores the same value before it reads it, instead of
+            // one thread for all others with "omp single", which ends with an OpenMP barrier
+            atomic_store_explicit(&threadpool->n_graph, omp_get_num_threads(), memory_order_relaxed);
 
             // Apply thread CPU mask and priority
             int ith = omp_get_thread_num();

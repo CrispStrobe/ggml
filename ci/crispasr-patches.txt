@@ -163,6 +163,7 @@
 1	src/ggml-cpu/ops.cpp	CrispASR patch (im2col by rows)
 2	src/ggml-cpu/ops.cpp	CrispASR patch (threaded conv_transpose_1d setup)
 1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (threaded unary ops)
+2	src/ggml-cpu/ggml-cpu.c	CrispASR patch (barrier sleeps)
 1	src/ggml-cpu/unary-ops.cpp	CrispASR patch (vectorized sin/cos)
 # --- AMX: batched input ----------------------------------------------------
 # Upstream offsets the weight matrix by batch and adds byte offsets to float

@@ -348,6 +348,17 @@ if (NOT GGML_BACKEND_DL)
     set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
 
     #
+    # test-cpu-barrier: many small nodes, more threads than cores
+
+    set(TEST_TARGET test-cpu-barrier)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.c)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+    foreach(n_threads 2 7)
+        add_test(NAME ${TEST_TARGET}-${n_threads} COMMAND $<TARGET_FILE:${TEST_TARGET}> ${n_threads} 20)
+        add_test(NAME ${TEST_TARGET}-pool-${n_threads} COMMAND $<TARGET_FILE:${TEST_TARGET}> ${n_threads} 20 pool)
+    endforeach()
+
+    #
     # test-gelu-erf
 
     set(TEST_TARGET test-gelu-erf)
