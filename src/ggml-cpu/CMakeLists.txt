@@ -410,14 +410,18 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         endif()
 
         # Fixed AVX2 baseline: add the repack kernels for CPUs with VNNI, picked at run time (repack-variants.h)
-        if (GGML_AVX2 AND GGML_FMA AND GGML_F16C AND NOT GGML_NATIVE AND NOT GGML_AVX512 AND NOT GGML_AVX_VNNI
+        # MSVC has no options for FMA and F16C, /arch:AVX2 includes them.
+        if (GGML_AVX2 AND (MSVC OR (GGML_FMA AND GGML_F16C)) AND NOT GGML_NATIVE AND NOT GGML_AVX512 AND NOT GGML_AVX_VNNI
                 AND NOT GGML_BACKEND_DL AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             if (MSVC)
-                set(GGML_REPACK_AVX512VNNI_FLAGS /arch:AVX512 /D__AVX512VNNI__)
-                set(GGML_REPACK_AVXVNNI_FLAGS /arch:AVX2 /D__AVXVNNI__)
                 if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-                    list(APPEND GGML_REPACK_AVX512VNNI_FLAGS -mavx512vnni)
-                    list(APPEND GGML_REPACK_AVXVNNI_FLAGS -mavxvnni)
+                    set(GGML_REPACK_AVX512VNNI_FLAGS /arch:AVX512 -mavx512vnni)
+                    set(GGML_REPACK_AVXVNNI_FLAGS -mavxvnni)
+                else()
+                    # cl takes every intrinsic without /arch. So only the kernels use the new
+                    # instructions, and the linker can share inline functions with other files.
+                    set(GGML_REPACK_AVX512VNNI_FLAGS /D__AVX512F__ /D__AVX512CD__ /D__AVX512VL__ /D__AVX512DQ__ /D__AVX512BW__ /D__AVX512VNNI__)
+                    set(GGML_REPACK_AVXVNNI_FLAGS /D__AVXVNNI__)
                 endif()
                 set(GGML_REPACK_X86_VARIANTS_OK TRUE)
             else()

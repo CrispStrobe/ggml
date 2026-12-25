@@ -164,6 +164,7 @@
 4	src/ggml-cpu/arch/x86/repack.cpp	gemm_q8_0_4x8x
 2	src/ggml-cpu/arch/x86/repack.cpp	gemm_q4_K_8x8(
 1	src/ggml-cpu/CMakeLists.txt	arch/x86/repack-avx512vnni.cpp
+1	src/ggml-cpu/CMakeLists.txt	(MSVC OR (GGML_FMA AND GGML_F16C))
 1	src/ggml-cpu/arch/x86/repack-variants.h	ggml_repack_x86_level
 2	src/ggml-cpu/vec.cpp	ggml_v_gelu_erf(
 
