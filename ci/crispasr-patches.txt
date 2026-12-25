@@ -181,3 +181,8 @@
 # Upstream pads every tile to 64 x 64 and takes the scalar path below 64 rows.
 1	src/ggml-cpu/ops.cpp	neq1 >= Q_TILE_MIN
 1	src/ggml-cpu/ops.cpp	const int kv_cols
+
+# --- packed products: a row alone rounds as in a batch ----------------------
+# Speculative decoding needs it. tests/test-extra-buft-mul-mat.cpp compares.
+2	src/ggml-cpu/arch/x86/repack.cpp	if (start) {
+1	src/ggml-cpu/arch/x86/repack.cpp	iacc_b = _mm256_permutevar8x32_epi32(iacc_b, finalpermutemask);
