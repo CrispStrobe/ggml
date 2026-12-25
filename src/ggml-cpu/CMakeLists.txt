@@ -409,6 +409,45 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             endif()
         endif()
 
+        # Fixed AVX2 baseline: add the repack kernels for CPUs with VNNI, picked at run time (repack-variants.h)
+        # MSVC has no options for FMA and F16C, /arch:AVX2 includes them.
+        if (GGML_AVX2 AND (MSVC OR (GGML_FMA AND GGML_F16C)) AND NOT GGML_NATIVE AND NOT GGML_AVX512 AND NOT GGML_AVX_VNNI
+                AND NOT GGML_BACKEND_DL AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+            if (MSVC)
+                if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+                    set(GGML_REPACK_AVX512VNNI_FLAGS /arch:AVX512 -mavx512vnni)
+                    set(GGML_REPACK_AVXVNNI_FLAGS -mavxvnni)
+                else()
+                    # cl takes every intrinsic without /arch. So only the kernels use the new
+                    # instructions, and the linker can share inline functions with other files.
+                    set(GGML_REPACK_AVX512VNNI_FLAGS /D__AVX512F__ /D__AVX512CD__ /D__AVX512VL__ /D__AVX512DQ__ /D__AVX512BW__ /D__AVX512VNNI__)
+                    set(GGML_REPACK_AVXVNNI_FLAGS /D__AVXVNNI__)
+                endif()
+                set(GGML_REPACK_X86_VARIANTS_OK TRUE)
+            else()
+                include(CheckCXXCompilerFlag)
+                set(GGML_REPACK_AVX512VNNI_FLAGS -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw -mavx512vnni)
+                set(GGML_REPACK_AVXVNNI_FLAGS -mavxvnni)
+                check_cxx_compiler_flag(-mavx512vnni GGML_CXX_HAS_AVX512VNNI)
+                check_cxx_compiler_flag(-mavxvnni    GGML_CXX_HAS_AVXVNNI)
+                if (GGML_CXX_HAS_AVX512VNNI AND GGML_CXX_HAS_AVXVNNI)
+                    set(GGML_REPACK_X86_VARIANTS_OK TRUE)
+                endif()
+            endif()
+            if (GGML_REPACK_X86_VARIANTS_OK)
+                list(APPEND GGML_CPU_SOURCES
+                    ggml-cpu/arch/x86/repack-avx512vnni.cpp
+                    ggml-cpu/arch/x86/repack-avxvnni.cpp
+                    )
+                set_source_files_properties(ggml-cpu/arch/x86/repack-avx512vnni.cpp
+                    PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVX512VNNI_FLAGS}")
+                set_source_files_properties(ggml-cpu/arch/x86/repack-avxvnni.cpp
+                    PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVXVNNI_FLAGS}")
+                set_source_files_properties(ggml-cpu/arch/x86/repack.cpp
+                    PROPERTIES COMPILE_DEFINITIONS GGML_REPACK_X86_VARIANTS)
+            endif()
+        endif()
+
         if (GGML_BACKEND_DL)
             if (GGML_NATIVE)
                 # the feature check relies on ARCH_DEFINITIONS, but it is not set with GGML_NATIVE
