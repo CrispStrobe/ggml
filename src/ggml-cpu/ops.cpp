@@ -4994,12 +4994,7 @@ static void ggml_compute_forward_out_prod_f32(
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
 
-    if (ith == 0) {
-        ggml_vec_set_f32(ne0*ne1*ne2*ne3, (float *)dst->data, 0);
-    }
-    ggml_barrier(params->threadpool);
-
-    // dst[:,:,:,:] = 0
+    // dst[:,:,:,:] = 0, by the thread that fills the row
     // for i2,i3:
     //   for i1:
     //     for i01:
@@ -5028,6 +5023,12 @@ static void ggml_compute_forward_out_prod_f32(
 
     for (int64_t bir = ir0; bir < ir1; bir += blck_1) {
         const int64_t bir1 = MIN(bir + blck_1, ir1);
+        for (int64_t ir = bir; ir < bir1; ++ir) {
+            const int64_t i3 = ir/(ne2*ne1);
+            const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
+            const int64_t i1 = (ir - i3*ne2*ne1 - i2*ne1);
+            ggml_vec_set_f32(ne0, (float *) ((char *) dst->data + (i1*nb1 + i2*nb2 + i3*nb3)), 0);
+        }
         for (int64_t bi01 = 0; bi01 < ne01; bi01 += blck_0) {
             const int64_t bne01 = MIN(bi01 + blck_0, ne01);
             for (int64_t ir = bir; ir < bir1; ++ir) {
@@ -8269,10 +8270,11 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
     const char * knl_data = (const char *)kernel->data;
     const ggml_type knl_type = kernel->type;
 
-    const int64_t rows_total = p.dst_h * p.batch;
-    const int64_t rows_per_thread = (rows_total + params->nth - 1) / params->nth;
-    const int64_t row_start = params->ith * rows_per_thread;
-    const int64_t row_end = MIN(row_start + rows_per_thread, rows_total);
+    // split over positions, not rows: a 1-D convolution has a single row
+    const int64_t pos_total = p.dst_h * p.batch * p.dst_w;
+    const int64_t pos_per_thread = (pos_total + params->nth - 1) / params->nth;
+    const int64_t pos_start = params->ith * pos_per_thread;
+    const int64_t pos_end = MIN(pos_start + pos_per_thread, pos_total);
 
 #ifdef GGML_SIMD
     int64_t c_pkg_end = 0;
@@ -8289,10 +8291,12 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
     const int64_t c_pkg_end = 0;
 #endif
 
-    for (int64_t row = row_start; row < row_end; ++row) {
+    for (int64_t row = pos_start / p.dst_w; row * p.dst_w < pos_end; ++row) {
         const int64_t dst_y = row % p.dst_h;
         const float * src_data = (const float *)src->data + (row / p.dst_h) * p.src_w * p.src_h * c;
-        for (int64_t dst_x = 0; dst_x < p.dst_w; ++dst_x) {
+        const int64_t x_start = MAX(pos_start - row * p.dst_w, 0);
+        const int64_t x_end   = MIN(pos_end - row * p.dst_w, p.dst_w);
+        for (int64_t dst_x = x_start; dst_x < x_end; ++dst_x) {
             float * dst_data = (float *)dst->data + (row * p.dst_w + dst_x) * c;
             const int64_t src_y_base = dst_y * p.stride_y - p.pad_y;
             const int64_t src_x_base = dst_x * p.stride_x - p.pad_x;
