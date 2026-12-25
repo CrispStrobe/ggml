@@ -201,28 +201,42 @@ struct tile_config_t{
 //    advanced-matrix-extensions-intrinsics-functions.html
 //
 
-inline void ggml_tile_config_init(void) {
-    static thread_local bool done = false;
+// The tile configuration belongs to the thread, not to ggml: other libraries in the
+// process (oneDNN, PyTorch) load and release their own between two graphs. So load ours
+// for each operation, and put back what was there before.
+struct ggml_tile_config_scope {
+    alignas(64) tile_config_t prev;
+    bool changed;
 
-    if (done) {
-        return;
+    ggml_tile_config_scope() {
+        alignas(64) tile_config_t tc = {};
+        tc.palette_id = 1;
+        tc.start_row = 0;
+        tc.rows[0] = 8;   tc.colsb[0] = 64;
+        tc.rows[1] = 8;   tc.colsb[1] = 64;
+        tc.rows[2] = 16;  tc.colsb[2] = 32;
+        tc.rows[3] = 16;  tc.colsb[3] = 32;
+        tc.rows[4] = 16;  tc.colsb[4] = 64;
+        tc.rows[5] = 16;  tc.colsb[5] = 64;
+        tc.rows[6] = 16;  tc.colsb[6] = 64;
+        tc.rows[7] = 16;  tc.colsb[7] = 64;
+
+        _tile_storeconfig(&prev);
+        changed = memcmp(&prev, &tc, sizeof(tc)) != 0;
+        if (changed) {
+            _tile_loadconfig(&tc);
+        }
     }
 
-    alignas(64) tile_config_t tc = {};
-    tc.palette_id = 1;
-    tc.start_row = 0;
-    tc.rows[0] = 8;   tc.colsb[0] = 64;
-    tc.rows[1] = 8;   tc.colsb[1] = 64;
-    tc.rows[2] = 16;  tc.colsb[2] = 32;
-    tc.rows[3] = 16;  tc.colsb[3] = 32;
-    tc.rows[4] = 16;  tc.colsb[4] = 64;
-    tc.rows[5] = 16;  tc.colsb[5] = 64;
-    tc.rows[6] = 16;  tc.colsb[6] = 64;
-    tc.rows[7] = 16;  tc.colsb[7] = 64;
+    ~ggml_tile_config_scope() {
+        if (changed) {
+            _tile_loadconfig(&prev); // palette 0, no configuration, releases the tiles
+        }
+    }
 
-    _tile_loadconfig(&tc);
-    done = true;
-}
+    ggml_tile_config_scope(const ggml_tile_config_scope &) = delete;
+    ggml_tile_config_scope & operator=(const ggml_tile_config_scope &) = delete;
+};
 
 // we need an extra 16 * 4B (TILE_N * int32_t) for each NB/KB block for compensation.
 // See the notes `s8s8 igemm compensation in avx512-vnni` for detail.
@@ -2473,8 +2487,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     const int NB = div_up(N, BLOCK_N);
 
     parallel_for_ggml(params, n_batch * MB * NB, [&](int begin, int end) {
-        // init tile config for each thread
-        ggml_tile_config_init();
+        ggml_tile_config_scope tiles;
 
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             const int KB = K / blck_size;
