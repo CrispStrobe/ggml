@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 #include <cassert>
 #include <cstdlib> // for qsort
 #include <cstdio>  // for GGML_ASSERT
@@ -6424,6 +6425,131 @@ static inline __m128i q8_0_4x8_dot4(const uint8_t * GGML_RESTRICT w, const int8_
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+#define GGML_Q8_0_4X8_AVX512 1
+
+// Dequantized pair accumulation shared by the 512-bit GEMV and GEMM. Every
+// output element sees the same float operations in the same order as the
+// 256-bit GEMV: acc = fma(float(isum), d_weight * d_activation, acc) per block.
+
+// Weight chunk k of two neighbouring 4-column blocks: 8 columns x 8 bytes.
+static inline __m512i q8_0_4x8_load2(const block_q8_0x4 * b0, const block_q8_0x4 * b1, int k) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (b0->qs + 32 * k))),
+                              _mm256_loadu_si256((const __m256i *) (b1->qs + 32 * k)), 1);
+}
+
+// Weight scales of the 8 columns, each repeated twice.
+static inline __m512 q8_0_4x8_scales2(const block_q8_0x4 * b0, const block_q8_0x4 * b1) {
+    const __m128i h = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) b0->d), _mm_loadl_epi64((const __m128i *) b1->d));
+    const __m512 d = _mm512_castps256_ps512(_mm256_cvtph_ps(h));
+    return _mm512_permutexvar_ps(_mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0), d);
+}
+
+// Rows of one GEMM group, unpacked once and reused for every weight column.
+struct q8_0_4x8_rows {
+    float   d[4];
+    uint8_t qs[128]; // biased by 128
+};
+
+// NR4 groups of 4 activation rows against 8 weight columns.
+template <int NR4>
+static inline void gemm_q8_0_4x8_avx512_8col(int nb, float * s, size_t bs, const block_q8_0x4 * b0, const block_q8_0x4 * b1,
+                                             const q8_0_4x8_rows * const * a) {
+    const __m512i bias = _mm512_set1_epi8((char) 0x80);
+    __m512 acc[2 * NR4];
+    for (int p = 0; p < 2 * NR4; p++) {
+        acc[p] = _mm512_setzero_ps();
+    }
+    for (int l = 0; l < nb; l++) {
+        __m512i comp = _mm512_setzero_si512();
+        __m512i isum[4 * NR4];
+        for (int m = 0; m < 4 * NR4; m++) {
+            isum[m] = _mm512_setzero_si512();
+        }
+        for (int k = 0; k < 4; k++) {
+            const __m512i w = q8_0_4x8_load2(b0 + l, b1 + l, k);
+            comp = _mm512_dpbusd_epi32(comp, bias, w);
+            for (int m = 0; m < 4 * NR4; m++) {
+                int64_t ak;
+                memcpy(&ak, a[m / 4][l].qs + 32 * k + 8 * (m % 4), sizeof(ak));
+                isum[m] = _mm512_dpbusd_epi32(isum[m], _mm512_set1_epi64(ak), w);
+            }
+        }
+        const __m512 dw = q8_0_4x8_scales2(b0 + l, b1 + l);
+        for (int p = 0; p < 2 * NR4; p++) {
+            const __m512i x = _mm512_sub_epi32(isum[2 * p], comp);
+            const __m512i y = _mm512_sub_epi32(isum[2 * p + 1], comp);
+            // lanes (2j, 2j+1) = column j of the first and of the second row
+            const __m512i h = _mm512_mask_blend_epi32(0xAAAA, _mm512_add_epi32(x, _mm512_srli_epi64(x, 32)),
+                                                      _mm512_add_epi32(y, _mm512_slli_epi64(y, 32)));
+            double da;
+            memcpy(&da, a[p / 2][l].d + 2 * (p % 2), sizeof(da));
+            const __m512 scale = _mm512_mul_ps(dw, _mm512_castpd_ps(_mm512_set1_pd(da)));
+            acc[p] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(h), scale, acc[p]);
+        }
+    }
+    const __m512i even = _mm512_set_epi32(15, 13, 11, 9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2, 0);
+    for (int p = 0; p < 2 * NR4; p++) {
+        const __m512 v = _mm512_permutexvar_ps(even, acc[p]);
+        _mm256_storeu_ps(s + (2 * p) * bs, _mm512_castps512_ps256(v));
+        _mm256_storeu_ps(s + (2 * p + 1) * bs, _mm512_extractf32x8_ps(v, 1));
+    }
+}
+
+static void gemm_q8_0_4x8_avx512(int nb, float * s, size_t bs, const block_q8_0x4 * b, const block_q8_0x4 * a, int nr4, int nc8) {
+    static thread_local std::vector<q8_0_4x8_rows> rows;
+    if (rows.size() < (size_t) nb * 2) {
+        rows.resize((size_t) nb * 2);
+    }
+    const __m512i bias = _mm512_set1_epi8((char) 0x80);
+    for (int y = 0; y < nr4;) {
+        const int n = nr4 - y >= 2 ? 2 : 1;
+        const q8_0_4x8_rows * group[2] = { rows.data(), rows.data() + nb };
+        for (int i = 0; i < n; i++) {
+            for (int l = 0; l < nb; l++) {
+                const block_q8_0x4 * src = a + (size_t) (y + i) * nb + l;
+                q8_0_4x8_rows * dst = rows.data() + (size_t) i * nb + l;
+                _mm_storeu_ps(dst->d, _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) src->d)));
+                for (int k = 0; k < 128; k += 64) {
+                    _mm512_storeu_si512(dst->qs + k, _mm512_xor_si512(_mm512_loadu_si512(src->qs + k), bias));
+                }
+            }
+        }
+        for (int x = 0; x < nc8; x++) {
+            const block_q8_0x4 * b0 = b + (size_t) (2 * x) * nb;
+            float * out = s + (size_t) (4 * y) * bs + 8 * x;
+            if (n == 2) {
+                gemm_q8_0_4x8_avx512_8col<2>(nb, out, bs, b0, b0 + nb, group);
+            } else {
+                gemm_q8_0_4x8_avx512_8col<1>(nb, out, bs, b0, b0 + nb, group);
+            }
+        }
+        y += n;
+    }
+}
+
+// One activation row against 8 weight columns.
+static inline void gemv_q8_0_4x8_avx512_8col(int nb, float * s, const block_q8_0x4 * b0, const block_q8_0x4 * b1, const block_q8_0 * a) {
+    __m512 acc = _mm512_setzero_ps();
+    const __m512i zero = _mm512_setzero_si512();
+    for (int l = 0; l < nb; l++) {
+        __m512i isum = zero;
+        for (int k = 0; k < 4; k++) {
+            int64_t ak;
+            memcpy(&ak, a[l].qs + 8 * k, sizeof(ak));
+            const __m512i w = q8_0_4x8_load2(b0 + l, b1 + l, k);
+            const __m512i v = _mm512_set1_epi64(ak);
+            isum = _mm512_dpbusd_epi32(isum, _mm512_abs_epi8(w), _mm512_mask_sub_epi8(v, _mm512_movepi8_mask(w), zero, v));
+        }
+        const __m512i h = _mm512_add_epi32(isum, _mm512_shuffle_epi32(isum, (_MM_PERM_ENUM) 0xB1));
+        const __m512 scale = _mm512_mul_ps(q8_0_4x8_scales2(b0 + l, b1 + l), _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(a[l].d)));
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(h), scale, acc);
+    }
+    const __m512i even = _mm512_set_epi32(15, 13, 11, 9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2, 0);
+    _mm256_storeu_ps(s, _mm512_castps512_ps256(_mm512_permutexvar_ps(even, acc)));
+}
+#endif
+
 void ggml_gemv_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__)
     const int nb = n / QK8_0;
@@ -6433,7 +6559,14 @@ void ggml_gemv_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     UNUSED(bs);
     UNUSED(nr);
     const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
-    for (int x = 0; x < nc / 4; x++) {
+    int x = 0;
+#if defined(GGML_Q8_0_4X8_AVX512)
+    for (; x + 2 <= nc / 4; x += 2) {
+        const block_q8_0x4 * b0 = (const block_q8_0x4 *) vx + (x * nb);
+        gemv_q8_0_4x8_avx512_8col(nb, s + x * 4, b0, b0 + nb, a_ptr);
+    }
+#endif
+    for (; x < nc / 4; x++) {
         const block_q8_0x4 * b_ptr = (const block_q8_0x4 *) vx + (x * nb);
         __m128 acc = _mm_setzero_ps();
         for (int l = 0; l < nb; l++) {
@@ -6455,9 +6588,14 @@ void ggml_gemm_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     assert(n % QK8_0 == 0);
     assert(nr % 4 == 0);
     assert(nc % 4 == 0);
+    int x0 = 0;
+#if defined(GGML_Q8_0_4X8_AVX512)
+    gemm_q8_0_4x8_avx512(nb, s, bs, (const block_q8_0x4 *) vx, (const block_q8_0x4 *) vy, nr / 4, nc / 8);
+    x0 = nc / 8 * 2;
+#endif
     for (int y = 0; y < nr / 4; y++) {
         const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb);
-        for (int x = 0; x < nc / 4; x++) {
+        for (int x = x0; x < nc / 4; x++) {
             const block_q8_0x4 * b_ptr = (const block_q8_0x4 *) vx + (x * nb);
             __m128 acc[4] = { _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps() };
             for (int l = 0; l < nb; l++) {
@@ -6488,9 +6626,10 @@ void ggml_gemm_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     const __m256i h = _mm256_permute4x64_epi64(_mm256_hadd_epi32(isum[m], isum[m + 1]), 0xD8);
                     // h = [r c0 c1 c2 c3 | r+1 c0 c1 c2 c3]
                     const __m256 sc = _mm256_mul_ps(dw2, _mm256_set_m128(_mm_set1_ps(da[m + 1]), _mm_set1_ps(da[m])));
-                    const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(h), sc);
-                    acc[m] = _mm_add_ps(acc[m], _mm256_castps256_ps128(v));
-                    acc[m + 1] = _mm_add_ps(acc[m + 1], _mm256_extractf128_ps(v, 1));
+                    const __m256 v = _mm256_cvtepi32_ps(h);
+                    // Fused like the GEMV path, so a row rounds the same in a block as on its own.
+                    acc[m] = _mm_fmadd_ps(_mm256_castps256_ps128(v), _mm256_castps256_ps128(sc), acc[m]);
+                    acc[m + 1] = _mm_fmadd_ps(_mm256_extractf128_ps(v, 1), _mm256_extractf128_ps(sc, 1), acc[m + 1]);
                 }
             }
             for (int m = 0; m < 4; m++) {
