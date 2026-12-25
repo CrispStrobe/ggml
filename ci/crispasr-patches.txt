@@ -194,3 +194,7 @@
 # Speculative decoding needs it. tests/test-extra-buft-mul-mat.cpp compares.
 2	src/ggml-cpu/arch/x86/repack.cpp	if (start) {
 1	src/ggml-cpu/arch/x86/repack.cpp	iacc_b = _mm256_permutevar8x32_epi32(iacc_b, finalpermutemask);
+
+# --- ARM: GCC 11.4 scrambles vld1_s8_x4 -------------------------------------
+# Single rows times packed Q8_0 or Q1_0 weights came out wrong on CPUs with i8mm.
+2	src/ggml-cpu/arch/arm/repack.cpp	CrispASR patch (no vld1_s8_x4)

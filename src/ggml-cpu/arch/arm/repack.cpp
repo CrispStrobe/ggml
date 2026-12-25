@@ -1922,11 +1922,11 @@ void ggml_gemv_q8_0_4x8_q8_0(int                        n,
             int8x16x4_t b_high = vld1q_s8_x4((const int8_t *) b_ptr->qs + 64);
             float16x4_t bd     = vld1_f16((const __fp16 *) b_ptr->d);
 
-            int8x8x4_t  a_chunks = vld1_s8_x4(a_ptr->qs);
-            int8x16_t   a0       = vcombine_s8(a_chunks.val[0], a_chunks.val[0]);
-            int8x16_t   a1       = vcombine_s8(a_chunks.val[1], a_chunks.val[1]);
-            int8x16_t   a2       = vcombine_s8(a_chunks.val[2], a_chunks.val[2]);
-            int8x16_t   a3       = vcombine_s8(a_chunks.val[3], a_chunks.val[3]);
+            // CrispASR patch (no vld1_s8_x4) — MUST RE-APPLY after ggml bump. GCC 11.4 returns its vectors scrambled.
+            int8x16_t   a0       = vcombine_s8(vld1_s8(a_ptr->qs + 0), vld1_s8(a_ptr->qs + 0));
+            int8x16_t   a1       = vcombine_s8(vld1_s8(a_ptr->qs + 8), vld1_s8(a_ptr->qs + 8));
+            int8x16_t   a2       = vcombine_s8(vld1_s8(a_ptr->qs + 16), vld1_s8(a_ptr->qs + 16));
+            int8x16_t   a3       = vcombine_s8(vld1_s8(a_ptr->qs + 24), vld1_s8(a_ptr->qs + 24));
             float16x4_t ad       = vld1_dup_f16((const __fp16 *) &a_ptr->d);
 
             int32x4_t ret0 = vdupq_n_s32(0);
@@ -2053,11 +2053,11 @@ void ggml_gemv_q1_0_4x8_q8_0(int                        n,
                 const uint8_t * GGML_RESTRICT b_qs = (const uint8_t *) b_ptr[l].qs + k * 16;
                 const float ad = GGML_CPU_FP16_TO_FP32(a_blk->d);
 
-                int8x8x4_t  a_chunks = vld1_s8_x4(a_blk->qs);
-                int8x16_t   a0       = vcombine_s8(a_chunks.val[0], a_chunks.val[0]);
-                int8x16_t   a1       = vcombine_s8(a_chunks.val[1], a_chunks.val[1]);
-                int8x16_t   a2       = vcombine_s8(a_chunks.val[2], a_chunks.val[2]);
-                int8x16_t   a3       = vcombine_s8(a_chunks.val[3], a_chunks.val[3]);
+                // CrispASR patch (no vld1_s8_x4) — MUST RE-APPLY after ggml bump. GCC 11.4 returns its vectors scrambled.
+                int8x16_t   a0       = vcombine_s8(vld1_s8(a_blk->qs + 0), vld1_s8(a_blk->qs + 0));
+                int8x16_t   a1       = vcombine_s8(vld1_s8(a_blk->qs + 8), vld1_s8(a_blk->qs + 8));
+                int8x16_t   a2       = vcombine_s8(vld1_s8(a_blk->qs + 16), vld1_s8(a_blk->qs + 16));
+                int8x16_t   a3       = vcombine_s8(vld1_s8(a_blk->qs + 24), vld1_s8(a_blk->qs + 24));
 
                 int32x4_t ret0 = vdupq_n_s32(0);
                 int32x4_t ret1 = vdupq_n_s32(0);
