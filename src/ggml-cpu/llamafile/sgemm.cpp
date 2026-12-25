@@ -56,6 +56,7 @@
 
 #include <array>
 #include <type_traits>
+#include <vector>
 
 #ifdef _MSC_VER
 #define NOINLINE __declspec(noinline)
@@ -1919,6 +1920,214 @@ class tinyBLAS_Q0_ARM {
     const int nth;
 };
 #endif // __ARM_FEATURE_DOTPROD
+
+// CrispASR patch (q8_0/q4_0 panels) — MUST RE-APPLY after ggml bump.
+//
+// Q8_0 and Q4_0 weights with the VNNI instructions. tinyBLAS_Q0_AVX below takes 4 rows at a time and adds up inside
+// the registers for every block. Here ROWS rows are first laid side by side in groups of 4 bytes, so that each lane
+// belongs to one row and nothing is added across lanes. The layout costs as much as a few columns, hence MIN_COLS.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#define GGML_Q0_PANEL 16
+#elif defined(__AVXVNNI__) && defined(__FMA__)
+#define GGML_Q0_PANEL 8
+#endif
+
+#if defined(GGML_Q0_PANEL)
+template <typename TA>
+class tinyBLAS_Q0_PANEL {
+  public:
+    static constexpr int64_t ROWS     = GGML_Q0_PANEL;
+    static constexpr int64_t MIN_COLS = 8;
+
+    tinyBLAS_Q0_PANEL(const ggml_compute_params * params, int64_t k,
+                      const TA * A, int64_t lda,
+                      const block_q8_0 * B, int64_t ldb,
+                      float * C, int64_t ldc)
+        : params(params), A(A), B(B), C(C), k(k), lda(lda), ldb(ldb), ldc(ldc) {
+    }
+
+    bool matmul(int64_t m, int64_t n) {
+        const int64_t panels = (m + ROWS - 1) / ROWS;
+        if (n < MIN_COLS || panels < 2 * params->nth) {
+            return false;
+        }
+
+        thread_local std::vector<panel_block> panel;
+        thread_local std::vector<column_block> columns;
+        panel.resize(k);
+        columns.resize(COLS_PER_JOB * k);
+
+        if (params->ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, params->nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        const int64_t groups   = (n + COLS_PER_JOB - 1) / COLS_PER_JOB;
+        int64_t       prepared = -1;
+        for (int64_t job = params->ith; job < panels * groups; job = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            const int64_t group = job / panels;
+            const int64_t i0    = job % panels * ROWS;
+            const int64_t j0    = group * COLS_PER_JOB;
+            const int64_t cols  = MIN(COLS_PER_JOB, n - j0);
+            if (group != prepared) {
+                prepare_columns(columns.data(), j0, cols);
+                prepared = group;
+            }
+            pack(panel.data(), i0, MIN(ROWS, m - i0));
+
+            const int64_t rows = MIN(ROWS, m - i0);
+            int64_t j = 0;
+            for (; j + 4 <= cols; j += 4) {
+                kernel<4>(panel.data(), columns.data() + j * k, i0, rows, j0 + j);
+            }
+            for (; j < cols; j++) {
+                kernel<1>(panel.data(), columns.data() + j * k, i0, rows, j0 + j);
+            }
+        }
+
+        ggml_barrier(params->threadpool);
+        return true;
+    }
+
+  private:
+    static constexpr int64_t COLS_PER_JOB = 256;
+    static constexpr int     GROUPS       = QK8_0 / 4;
+
+    // one block of ROWS rows: codes shifted to unsigned, as the first operand of dpbusd has to be
+    struct panel_block {
+        float    d[ROWS];
+        uint32_t q[GROUPS][ROWS];
+    };
+    // of one block of a column: its scale, and what the shift of the codes adds to each product with it
+    struct column_block {
+        float   d;
+        int32_t shift;
+    };
+
+    static void codes(const block_q8_0 & b, uint8_t * out) {
+        for (int i = 0; i < QK8_0; i++) {
+            out[i] = (uint8_t) b.qs[i] ^ 0x80; // + 128
+        }
+    }
+    static void codes(const block_q4_0 & b, uint8_t * out) {
+        const __m128i x   = _mm_loadu_si128((const __m128i *) b.qs);
+        const __m128i low = _mm_set1_epi8(15);
+        _mm_storeu_si128((__m128i *) out, _mm_and_si128(x, low)); // + 8
+        _mm_storeu_si128((__m128i *) out + 1, _mm_and_si128(_mm_srli_epi16(x, 4), low));
+    }
+    static constexpr int32_t SHIFT = std::is_same_v<TA, block_q8_0> ? 128 : 8;
+
+    void pack(panel_block * out, int64_t i0, int64_t rows) const {
+        if (rows < ROWS) {
+            memset(out, 0, k * sizeof(panel_block));
+        }
+        for (int64_t r = 0; r < rows; r++) {
+            const TA * row = A + (i0 + r) * lda;
+            for (int64_t l = 0; l < k; l++) {
+                uint32_t q[GROUPS];
+                codes(row[l], (uint8_t *) q);
+                out[l].d[r] = unhalf(row[l].d);
+                for (int g = 0; g < GROUPS; g++) {
+                    out[l].q[g][r] = q[g];
+                }
+            }
+        }
+    }
+
+    void prepare_columns(column_block * out, int64_t j0, int64_t cols) const {
+        for (int64_t j = 0; j < cols; j++) {
+            for (int64_t l = 0; l < k; l++) {
+                const block_q8_0 & b   = B[(j0 + j) * ldb + l];
+                int32_t            sum = 0;
+                for (int i = 0; i < QK8_0; i++) {
+                    sum += b.qs[i];
+                }
+                out[j * k + l] = { unhalf(b.d), sum * SHIFT };
+            }
+        }
+    }
+
+#if GGML_Q0_PANEL == 16
+    using VI = __m512i;
+    using VF = __m512;
+    static inline VI   izero()                 { return _mm512_setzero_si512(); }
+    static inline VF   fzero()                 { return _mm512_setzero_ps(); }
+    static inline VI   iload(const void * p)   { return _mm512_loadu_si512(p); }
+    static inline VF   fload(const float * p)  { return _mm512_loadu_ps(p); }
+    static inline void store(float * p, VF v)  { _mm512_storeu_ps(p, v); }
+    static inline VI   iset(int32_t v)         { return _mm512_set1_epi32(v); }
+    static inline VF   fset(float v)           { return _mm512_set1_ps(v); }
+    static inline VI   dot(VI s, VI u, VI b)   { return _mm512_dpbusd_epi32(s, u, b); }
+    static inline VF   to_float(VI v)          { return _mm512_cvtepi32_ps(v); }
+    static inline VI   isub(VI a, VI b)        { return _mm512_sub_epi32(a, b); }
+    static inline VF   mul(VF a, VF b)         { return _mm512_mul_ps(a, b); }
+    static inline VF   fma(VF a, VF b, VF c)   { return _mm512_fmadd_ps(a, b, c); }
+#else
+    using VI = __m256i;
+    using VF = __m256;
+    static inline VI   izero()                 { return _mm256_setzero_si256(); }
+    static inline VF   fzero()                 { return _mm256_setzero_ps(); }
+    static inline VI   iload(const void * p)   { return _mm256_loadu_si256((const __m256i *) p); }
+    static inline VF   fload(const float * p)  { return _mm256_loadu_ps(p); }
+    static inline void store(float * p, VF v)  { _mm256_storeu_ps(p, v); }
+    static inline VI   iset(int32_t v)         { return _mm256_set1_epi32(v); }
+    static inline VF   fset(float v)           { return _mm256_set1_ps(v); }
+    static inline VI   dot(VI s, VI u, VI b)   { return _mm256_dpbusd_avx_epi32(s, u, b); }
+    static inline VF   to_float(VI v)          { return _mm256_cvtepi32_ps(v); }
+    static inline VI   isub(VI a, VI b)        { return _mm256_sub_epi32(a, b); }
+    static inline VF   mul(VF a, VF b)         { return _mm256_mul_ps(a, b); }
+    static inline VF   fma(VF a, VF b, VF c)   { return _mm256_fmadd_ps(a, b, c); }
+#endif
+
+    template <int COLS>
+    NOINLINE void kernel(const panel_block * pa, const column_block * pc, int64_t i0, int64_t rows, int64_t j0) const {
+        const block_q8_0 * b[COLS];
+        VF                 acc[COLS];
+        for (int j = 0; j < COLS; j++) {
+            b[j]   = B + (j0 + j) * ldb;
+            acc[j] = fzero();
+        }
+        for (int64_t l = 0; l < k; l++) {
+            VI sum[COLS];
+            for (int j = 0; j < COLS; j++) {
+                sum[j] = izero();
+            }
+            for (int g = 0; g < GROUPS; g++) {
+                const VI a = iload(pa[l].q[g]);
+                for (int j = 0; j < COLS; j++) {
+                    int32_t four;
+                    memcpy(&four, b[j][l].qs + 4 * g, 4);
+                    sum[j] = dot(sum[j], a, iset(four));
+                }
+            }
+            const VF da = fload(pa[l].d);
+            for (int j = 0; j < COLS; j++) {
+                const column_block & c = pc[j * k + l];
+                acc[j] = fma(mul(da, fset(c.d)), to_float(isub(sum[j], iset(c.shift))), acc[j]);
+            }
+        }
+        for (int j = 0; j < COLS; j++) {
+            float * out = C + (j0 + j) * ldc + i0;
+            if (rows == ROWS) {
+                store(out, acc[j]);
+            } else {
+                float tmp[ROWS];
+                store(tmp, acc[j]);
+                memcpy(out, tmp, rows * sizeof(float));
+            }
+        }
+    }
+
+    const ggml_compute_params * params;
+    const TA * const            A;
+    const block_q8_0 * const    B;
+    float * const               C;
+    const int64_t               k;
+    const int64_t               lda;
+    const int64_t               ldb;
+    const int64_t               ldc;
+};
+#endif // GGML_Q0_PANEL
 
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
 template <typename TA, typename TB, typename TC>
@@ -4634,6 +4843,13 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
         if (Btype != GGML_TYPE_Q8_0)
            return false;
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
+#if defined(GGML_Q0_PANEL)
+        // CrispASR patch (q8_0/q4_0 panels)
+        if (tinyBLAS_Q0_PANEL<block_q8_0>(params, k, (const block_q8_0 *) A, lda, (const block_q8_0 *) B, ldb,
+                                          (float *) C, ldc).matmul(m, n)) {
+            return true;
+        }
+#endif
         tinyBLAS_Q0_AVX<block_q8_0, block_q8_0, float> tb{
             k, (const block_q8_0 *)A, lda,
             (const block_q8_0 *)B, ldb,
@@ -4682,6 +4898,13 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
         if (Btype != GGML_TYPE_Q8_0)
             return false;
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
+#if defined(GGML_Q0_PANEL)
+        // CrispASR patch (q8_0/q4_0 panels)
+        if (tinyBLAS_Q0_PANEL<block_q4_0>(params, k, (const block_q4_0 *) A, lda, (const block_q8_0 *) B, ldb,
+                                          (float *) C, ldc).matmul(m, n)) {
+            return true;
+        }
+#endif
         tinyBLAS_Q0_AVX<block_q4_0, block_q8_0, float> tb{
             k, (const block_q4_0 *)A, lda,
             (const block_q8_0 *)B, ldb,

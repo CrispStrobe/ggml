@@ -147,3 +147,13 @@
 # CUDA installs (redist component sets in CI/release, Windows and Linux) lack
 # the header; fall back to the four declarations it needs.
 1	src/ggml-cuda/ggml-cuda.cu	!__has_include(<nvml.h>)
+
+# --- CPU speed (2026-12) ----------------------------------------------------
+# Results do not change when one of these is lost, only the speed does.
+2	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (tinyBLAS leftover rows)
+3	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (q8_0/q4_0 panels)
+2	src/ggml-cpu/ops.cpp	CrispASR patch (blocked transposed copy)
+1	src/ggml-cpu/ops.cpp	CrispASR patch (im2col by rows)
+2	src/ggml-cpu/ops.cpp	CrispASR patch (threaded conv_transpose_1d setup)
+1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (threaded unary ops)
+1	src/ggml-cpu/unary-ops.cpp	CrispASR patch (vectorized sin/cos)
