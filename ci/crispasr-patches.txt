@@ -147,3 +147,49 @@
 # CUDA installs (redist component sets in CI/release, Windows and Linux) lack
 # the header; fall back to the four declarations it needs.
 1	src/ggml-cuda/ggml-cuda.cu	!__has_include(<nvml.h>)
+
+# --- CPU speed (2026-12) ----------------------------------------------------
+# Results do not change when one of these is lost, only the speed does.
+2	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (tinyBLAS leftover rows)
+3	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (q8_0/q4_0 panels)
+1	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (sgemm variants)
+1	src/ggml-cpu/CMakeLists.txt	ggml-cpu/llamafile/sgemm-avx512vnni.cpp
+2	src/ggml-cpu/tiled/tiled.cpp	CrispASR patch (tiled variants)
+1	src/ggml-cpu/tiled/tiled-kernel.cpp	CrispASR patch (tiled AVX-VNNI)
+3	src/ggml-cpu/tiled/tiled-kernel.cpp	tiled_run_microtile_vnni256
+1	src/ggml-cpu/CMakeLists.txt	ggml-cpu/tiled/tiled-avx512vnni.cpp
+1	src/ggml-cpu/arch/x86/quants.c	CrispASR patch (vectorized q8_K)
+2	src/ggml-cpu/ops.cpp	CrispASR patch (blocked transposed copy)
+1	src/ggml-cpu/ops.cpp	CrispASR patch (im2col by rows)
+2	src/ggml-cpu/ops.cpp	CrispASR patch (threaded conv_transpose_1d setup)
+1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (threaded unary ops)
+1	src/ggml-cpu/unary-ops.cpp	CrispASR patch (vectorized sin/cos)
+# --- AMX: batched input ----------------------------------------------------
+# Upstream offsets the weight matrix by batch and adds byte offsets to float
+# pointers, so [width, rows, batch] input reads and writes out of bounds.
+# tests/test-extra-buft-mul-mat.cpp crashes without the fix.
+1	src/ggml-cpu/amx/amx.cpp	src0->ne[2] != 1 || src0->ne[3] != 1
+1	src/ggml-cpu/amx/mmq.cpp	(char *)dst->data + dst_offset
+2	src/ggml-cpu/amx/mmq.cpp	(char *) dst->data + dst_offset
+1	src/ggml-cpu/repack.cpp	op->src[1]->ne[3] == 1
+
+# --- x86: VNNI repack kernels chosen at run time, vectorized exact GELU -----
+# A new public function in arch/x86/repack.cpp needs GGML_REPACK_X86_DISPATCH and
+# a line in repack-variants.h, or VNNI CPUs silently keep the AVX2 kernel.
+14	src/ggml-cpu/arch/x86/repack.cpp	GGML_REPACK_X86_DISPATCH(
+4	src/ggml-cpu/arch/x86/repack.cpp	gemm_q8_0_4x8x
+2	src/ggml-cpu/arch/x86/repack.cpp	gemm_q4_K_8x8(
+1	src/ggml-cpu/CMakeLists.txt	arch/x86/repack-avx512vnni.cpp
+1	src/ggml-cpu/CMakeLists.txt	(MSVC OR (GGML_FMA AND GGML_F16C))
+1	src/ggml-cpu/arch/x86/repack-variants.h	ggml_repack_x86_level
+2	src/ggml-cpu/vec.cpp	ggml_v_gelu_erf(
+
+# --- flash attention on short texts ---------------------------------------
+# Upstream pads every tile to 64 x 64 and takes the scalar path below 64 rows.
+1	src/ggml-cpu/ops.cpp	neq1 >= Q_TILE_MIN
+1	src/ggml-cpu/ops.cpp	const int kv_cols
+
+# --- packed products: a row alone rounds as in a batch ----------------------
+# Speculative decoding needs it. tests/test-extra-buft-mul-mat.cpp compares.
+2	src/ggml-cpu/arch/x86/repack.cpp	if (start) {
+1	src/ggml-cpu/arch/x86/repack.cpp	iacc_b = _mm256_permutevar8x32_epi32(iacc_b, finalpermutemask);

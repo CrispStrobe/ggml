@@ -5,6 +5,10 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#if defined(GGML_REPACK_X86_VARIANTS)
+#include "../arch/x86/repack-variants.h"
+#endif
+
 // kvalues table (impl section) for the iq4_xs unpack
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
@@ -1213,6 +1217,13 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (params->use_ref) {
         return false;
     }
+#if defined(GGML_REPACK_X86_VARIANTS)
+    // CrispASR patch (tiled variants) — MUST RE-APPLY after ggml bump. See repack-variants.h.
+    switch (ggml_repack_x86_level()) {
+        case 2: return ggml_compute_forward_mul_mat_tiled_avx512vnni(params, dst);
+        case 1: return ggml_compute_forward_mul_mat_tiled_avxvnni(params, dst);
+    }
+#endif
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
@@ -1234,6 +1245,13 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     if (params->use_ref) {
         return false;
     }
+#if defined(GGML_REPACK_X86_VARIANTS)
+    // CrispASR patch (tiled variants) — MUST RE-APPLY after ggml bump. See repack-variants.h.
+    switch (ggml_repack_x86_level()) {
+        case 2: return ggml_compute_forward_mul_mat_id_tiled_avx512vnni(params, dst, cur_a, cne1, expert_rows, scratch);
+        case 1: return ggml_compute_forward_mul_mat_id_tiled_avxvnni(params, dst, cur_a, cne1, expert_rows, scratch);
+    }
+#endif
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }

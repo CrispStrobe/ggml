@@ -399,6 +399,100 @@ static void tiled_run_microtile_avx2(const tiled_tile_src0 & src0, const tiled_t
     }
 }
 
+// CrispASR patch (tiled AVX-VNNI) — MUST RE-APPLY after ggml bump.
+// As in the AVX-512 VNNI kernel, the activations are transposed (tiled_repack_src1) so that every 32-bit lane belongs to
+// one column, and 4 weights at a time are broadcast. The integers and the float operations are those of the other
+// kernels, so are the results.
+#if defined(__AVXVNNI__)
+template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
+static void tiled_run_microtile_vnni256(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                        int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
+    constexpr int NB   = TILED_TILE_K / SUBBLK;
+    constexpr int NS   = SUBBLK / 16;
+    constexpr int NG   = SUBBLK / 4;
+    constexpr int ROWS = 4;
+
+    const int nkr       = (NK > 0) ? NK : num_k;
+    const int seff      = (NK > 0) ? 0 : slab;
+    const int qk_stride = nkr * TILED_TILE_K;
+    const int qk_off    = seff * TILED_TILE_K;
+    const int nb_stride = NB * nkr;
+    const int nb_off    = seff * NB;
+    const int bs_stride = (nkr == 1) ? TILED_TILE_ROWS : TILED_MICRO;
+    const int bs_off    = seff * TILED_MICRO;
+
+    for (int j = j0; j < j0 + TILED_MICRO; j += 8) {
+        const __m256 src1_d = _mm256_load_ps(&src1.d[seff * TILED_MICRO + j]);
+        __m256i bsums[NB];
+        for (int s = 0; s < NB; s++) {
+            bsums[s] = _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * NS) * bs_stride + j]);
+            if constexpr (NS == 2) {
+                bsums[s] = _mm256_add_epi32(bsums[s], _mm256_load_si256((const __m256i *) &src1.bsums[(bs_off + s * NS + 1) * bs_stride + j]));
+            }
+        }
+
+        for (int i = i0; i < i0 + TILED_MICRO; i += ROWS) {
+            __m256i s1[ROWS];
+            for (int t = 0; t < ROWS; t++) {
+                s1[t] = _mm256_setzero_si256();
+            }
+            for (int s = 0; s < NB; s++) {
+                __m256i sum[ROWS];
+                for (int t = 0; t < ROWS; t++) {
+                    sum[t] = _mm256_setzero_si256();
+                }
+                #pragma GCC unroll 8
+                for (int g = 0; g < NG; g++) {
+                    const int kg = s * NG + g;
+                    const __m256i codes = _mm256_load_si256((const __m256i *) &src1.q[(j + kg % 8) * qk_stride + qk_off + kg / 8 * 32]);
+                    #pragma GCC unroll 4
+                    for (int t = 0; t < ROWS; t++) {
+                        int32_t four;
+                        memcpy(&four, &src0.q[(i + t) * qk_stride + qk_off + kg * 4], 4);
+                        sum[t] = _mm256_dpbusd_avx_epi32(sum[t], _mm256_set1_epi32(four), codes);
+                    }
+                }
+                #pragma GCC unroll 4
+                for (int t = 0; t < ROWS; t++) {
+                    const __m256i scale = _mm256_set1_epi32(src0.scales[(i + t) * nb_stride + nb_off + s]);
+                    s1[t] = _mm256_add_epi32(s1[t], _mm256_mullo_epi32(sum[t], scale));
+                }
+            }
+
+            for (int t = 0; t < ROWS; t++) {
+                const int ar    = i + t;
+                const int d_off = seff * TILED_MICRO + ar;
+                // the sums of the activations fit 16 bits, so madd with the upper half zero is a 32-bit product
+                const int32_t * factors = HAS_MIN ? src0.mins : src0.scales;
+                __m256i s2 = _mm256_setzero_si256();
+                for (int s = 0; s < NB; s++) {
+                    const int32_t f = factors[ar * nb_stride + nb_off + s] & 0xffff;
+                    s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(bsums[s], _mm256_set1_epi32(f)));
+                }
+                if constexpr (BIAS != 0) {
+                    s1[t] = _mm256_sub_epi32(s1[t], _mm256_mullo_epi32(s2, _mm256_set1_epi32(BIAS)));
+                }
+
+                float * out = &buf[ar * buf_stride + j];
+                __m256  res = _mm256_mul_ps(_mm256_set1_ps(src0.d[d_off]), _mm256_cvtepi32_ps(s1[t]));
+#if defined(__FMA__)
+                if constexpr (HAS_MIN) {
+                    res = _mm256_fnmadd_ps(_mm256_set1_ps(src0.dmin[d_off]), _mm256_cvtepi32_ps(s2), res);
+                }
+                _mm256_storeu_ps(out, _mm256_fmadd_ps(res, src1_d, _mm256_loadu_ps(out)));
+#else
+                if constexpr (HAS_MIN) {
+                    res = _mm256_sub_ps(res, _mm256_mul_ps(_mm256_set1_ps(src0.dmin[d_off]), _mm256_cvtepi32_ps(s2)));
+                }
+                _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), _mm256_mul_ps(res, src1_d)));
+#endif
+            }
+        }
+    }
+}
+
+#endif // __AVXVNNI__
+
 #endif // __AVX2__
 
 #if defined(__AVX__) && !defined(__AVX2__)
@@ -511,6 +605,12 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
         tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     } else {
         tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+    }
+#elif defined(__AVXVNNI__)
+    if (standard) {
+        tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+    } else {
+        tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
     }
 #elif defined(__AVX2__)
     if (standard) {
@@ -639,11 +739,37 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
 // act-bias: pre-bias the activation in place (+128) so the MAC's maddubs(q1b, w) sees unsigned bytes;
 // no transpose on AVX2 (natural layout). 16 rows x n_tiles*64 bytes, row r at base + r*row_stride
 void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+    const int row_stride = num_k * TILED_TILE_K;
+    uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
+#if defined(__AVXVNNI__)
+    GGML_UNUSED(bias);
+    // transpose 8 rows x 8 groups of 4 codes in place: group g of the 32 bytes of 8 rows goes to row g
+    for (int r = 0; r < TILED_MICRO; r += 8) {
+        for (int off = 0; off < row_stride; off += 32) {
+            __m256i v[8], w[8];
+            for (int l = 0; l < 8; l++) {
+                v[l] = _mm256_load_si256((const __m256i *) (base + (r + l) * row_stride + off));
+            }
+            for (int l = 0; l < 8; l += 2) {
+                w[l]     = _mm256_unpacklo_epi32(v[l], v[l + 1]);
+                w[l + 1] = _mm256_unpackhi_epi32(v[l], v[l + 1]);
+            }
+            for (int l = 0; l < 8; l += 4) {
+                v[l]     = _mm256_unpacklo_epi64(w[l], w[l + 2]);
+                v[l + 1] = _mm256_unpackhi_epi64(w[l], w[l + 2]);
+                v[l + 2] = _mm256_unpacklo_epi64(w[l + 1], w[l + 3]);
+                v[l + 3] = _mm256_unpackhi_epi64(w[l + 1], w[l + 3]);
+            }
+            for (int l = 0; l < 4; l++) {
+                _mm256_store_si256((__m256i *) (base + (r + l) * row_stride + off), _mm256_permute2x128_si256(v[l], v[l + 4], 0x20));
+                _mm256_store_si256((__m256i *) (base + (r + l + 4) * row_stride + off), _mm256_permute2x128_si256(v[l], v[l + 4], 0x31));
+            }
+        }
+    }
+#else
     if (!bias) {
         return;
     }
-    const int row_stride = num_k * TILED_TILE_K;
-    uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
     const int nbytes = row_stride; // full row width
     const __m256i b128 = _mm256_set1_epi8((int8_t) 0x80);
     for (int r = 0; r < TILED_MICRO; r++) {
@@ -653,6 +779,7 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
             _mm256_storeu_si256((__m256i *) (row + off), _mm256_xor_si256(v, b128));
         }
     }
+#endif
 }
 #else
 void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {

@@ -501,9 +501,68 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q8_K_ref(x, y, k);
+// CrispASR patch (vectorized q8_K) — MUST RE-APPLY after ggml bump. Same result as quantize_row_q8_K_ref().
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX2__)
+    assert(k % QK_K == 0);
+    block_q8_K * GGML_RESTRICT y = vy;
+
+    const __m256  sign = _mm256_set1_ps(-0.0f);
+    const __m256i top  = _mm256_set1_epi8((char) 0x80);
+
+    for (int64_t i = 0; i < k / QK_K; i++, x += QK_K) {
+        // max_ps() returns the second value if one is not a number, so these are skipped
+        __m256 m0 = _mm256_setzero_ps();
+        __m256 m1 = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 16) {
+            m0 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j)), m0);
+            m1 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 8)), m1);
+        }
+        m0 = _mm256_max_ps(m0, m1);
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(m0), _mm256_extractf128_ps(m0, 1));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        const float amax = _mm_cvtss_f32(m);
+        if (amax == 0) {
+            memset(&y[i], 0, sizeof(y[i]));
+            continue;
+        }
+
+        // the first of the largest values decides the sign of the scale
+        float max = amax;
+        const __m256 vmax = _mm256_set1_ps(amax);
+        for (int j = 0; j < QK_K; j += 8) {
+            const __m256 v = _mm256_loadu_ps(x + j);
+            const int is = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(sign, v), vmax, _CMP_EQ_OQ));
+            if (is) {
+                const int negative = _mm256_movemask_ps(v);
+                max = (is & -is & negative) ? -amax : amax;
+                break;
+            }
+        }
+
+        const float  iscale = -127.f / max;
+        const __m256 scale  = _mm256_set1_ps(iscale);
+        for (int j = 0; j < QK_K; j += 32) {
+            __m256i q[4];
+            for (int l = 0; l < 4; l++) {
+                const __m256 v = _mm256_mul_ps(scale, _mm256_loadu_ps(x + j + 8 * l));
+                q[l] = _mm256_cvtps_epi32(_mm256_and_ps(v, _mm256_cmp_ps(v, v, _CMP_ORD_Q)));
+            }
+            const __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+            const __m256i v = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            _mm256_storeu_si256((__m256i *) (y[i].qs + j), v);
+            // sums of 8 values + 128
+            const __m256i s = _mm256_sad_epu8(_mm256_xor_si256(v, top), _mm256_setzero_si256());
+            const __m256i t = _mm256_add_epi64(s, _mm256_unpackhi_epi64(s, s));
+            y[i].bsums[j / 16]     = (int16_t) (_mm_cvtsi128_si32(_mm256_castsi256_si128(t)) - 16 * 128);
+            y[i].bsums[j / 16 + 1] = (int16_t) (_mm_cvtsi128_si32(_mm256_extracti128_si256(t, 1)) - 16 * 128);
+        }
+        y[i].d = 1 / iscale;
+    }
+#else
+    quantize_row_q8_K_ref(x, vy, k);
+#endif
 }
 
 //===================================== Dot products =================================

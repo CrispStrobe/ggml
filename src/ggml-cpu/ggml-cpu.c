@@ -2338,12 +2338,17 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = n_threads;
             } break;
-        case GGML_OP_SUB:
+        // CrispASR patch (threaded unary ops) — MUST RE-APPLY after ggml bump. Their
+        // kernels split the rows between threads already; upstream runs them on one.
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_SIN:
         case GGML_OP_COS:
+            {
+                n_tasks = n_threads;
+            } break;
+        case GGML_OP_SUB:
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
