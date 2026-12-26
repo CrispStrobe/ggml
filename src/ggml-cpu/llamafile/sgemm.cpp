@@ -54,6 +54,7 @@
 #endif
 
 #include "sgemm.h"
+#include "../thread-object.h"
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -2025,8 +2026,10 @@ class tinyBLAS_Q0_PANEL {
             return false;
         }
 
-        thread_local std::vector<panel_block> panel;
-        thread_local std::vector<column_block> columns;
+        static thread_local ggml_tls::object<std::vector<panel_block>> panel_obj;
+        std::vector<panel_block> & panel = *panel_obj;
+        static thread_local ggml_tls::object<std::vector<column_block>> columns_obj;
+        std::vector<column_block> & columns = *columns_obj;
         panel.resize(k);
         columns.resize(COLS_PER_JOB * k);
 

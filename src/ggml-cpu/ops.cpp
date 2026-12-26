@@ -5,6 +5,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "simd-transpose.h"
+#include "thread-object.h"
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
@@ -6603,11 +6604,11 @@ static void rope_yarn(
 }
 
 static void ggml_rope_cache_init(
-     float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
+     float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t n_cache, float ext_factor, float mscale,
      float * cache, float sin_sign, float theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
     float theta = theta_base;
-    for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
+    for (int64_t i0 = 0; i0 < n_cache; i0 += 2) {
         const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
         rope_yarn(
             theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
@@ -6620,7 +6621,7 @@ static void ggml_rope_cache_init(
 
 static void ggml_mrope_cache_init(
      float theta_base_t, float theta_base_h, float theta_base_w, float theta_base_e, int sections[4], bool is_imrope, bool indep_sects,
-     float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
+     float freq_scale, const float * freq_factors, float corr_dims[2], int64_t n_cache, float ext_factor, float mscale,
      float * cache, float sin_sign, float theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
     float theta_t = theta_base_t;
@@ -6630,9 +6631,8 @@ static void ggml_mrope_cache_init(
     int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
     int sec_w = sections[1] + sections[0];
     int sec_e = sections[2] + sec_w;
-    GGML_ASSERT(sect_dims <= ne0);
 
-    for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
+    for (int64_t i0 = 0; i0 < n_cache; i0 += 2) {
         const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
 
         int sector = (i0 / 2) % sect_dims;
@@ -6781,12 +6781,16 @@ static void ggml_compute_forward_rope_flt(
 
     if (mrope_used) {
         GGML_ASSERT(sections[0] > 0 || sections[1] > 0 || sections[2] > 0);
+        GGML_ASSERT(sections[0] + sections[1] + sections[2] + sections[3] <= ne0);
     }
 
     if (is_vision) {
         GGML_ASSERT(n_dims == ne0/2);
         GGML_ASSERT(n_offs == 0);
     }
+
+    // the channels that are rotated; freq_factors has no values for the others
+    const int64_t n_cache = is_vision ? ne0 : n_dims;
 
     const float * freq_factors = NULL;
     if (src2 != NULL) {
@@ -6814,7 +6818,7 @@ static void ggml_compute_forward_rope_flt(
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, n_cache, ext_factor, attn_factor, cache, sin_sign, theta_scale);
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -6823,7 +6827,7 @@ static void ggml_compute_forward_rope_flt(
                         const int64_t p_e = pos[i2 + ne2 * 3];
                         ggml_mrope_cache_init(
                             p_t, p_h, p_w, p_e, sections, is_imrope, is_vision,
-                            freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                            freq_scale, freq_factors, corr_dims, n_cache, ext_factor, attn_factor, cache, sin_sign, theta_scale);
                     }
 
                     last_i2 = i2;
@@ -7178,10 +7182,14 @@ void ggml_compute_forward_aa_snake_beta(
     // Per-thread scratch — persists for the lifetime of the worker thread.
     // BigVGAN AA invocations have bounded T_padded/T_up/T_cropped/T_ds_pad
     // (~12k floats at the largest layer), so the buffers grow once and stay.
-    thread_local std::vector<float> tl_padded;
-    thread_local std::vector<float> tl_upsampled;
-    thread_local std::vector<float> tl_ds_padded;
-    thread_local std::vector<float> tl_snake;
+    static thread_local ggml_tls::object<std::vector<float>> tl_padded_obj;
+    std::vector<float> & tl_padded = *tl_padded_obj;
+    static thread_local ggml_tls::object<std::vector<float>> tl_upsampled_obj;
+    std::vector<float> & tl_upsampled = *tl_upsampled_obj;
+    static thread_local ggml_tls::object<std::vector<float>> tl_ds_padded_obj;
+    std::vector<float> & tl_ds_padded = *tl_ds_padded_obj;
+    static thread_local ggml_tls::object<std::vector<float>> tl_snake_obj;
+    std::vector<float> & tl_snake = *tl_snake_obj;
     if ((int) tl_padded.size()    < T_padded)  tl_padded.resize(T_padded);
     if ((int) tl_upsampled.size() < T_up)      tl_upsampled.resize(T_up);
     if ((int) tl_ds_padded.size() < T_ds_pad)  tl_ds_padded.resize(T_ds_pad);
