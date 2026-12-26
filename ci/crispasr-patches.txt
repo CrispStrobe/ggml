@@ -203,3 +203,9 @@
 # Upstream cuts the decimals off. CrispASR asks for rounding on every CPU backend.
 1	src/ggml-cpu/ggml-cpu.c	return quantize_row_q8_0_wasm_nearest;
 1	src/ggml-cpu/ggml-cpu.c	return quantize_row_q8_1_wasm_nearest;
+
+# --- scheduler memory on demand ------------------------------------------------
+# Upstream reserves GGML_SCHED_MAX_SPLIT_INPUTS*2 tensors per node when a scheduler is made: 5 GiB
+# for 262144 nodes, committed at once on Windows and in WebAssembly. tests/test-sched-memory.cpp.
+4	src/ggml-backend.cpp	ggml_backend_sched_tensor_ctx(sched)
+1	src/ggml-backend.cpp	ggml_backend_sched_backend_ids_grow(sched, graph_size);
