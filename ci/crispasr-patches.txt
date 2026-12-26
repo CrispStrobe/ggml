@@ -198,3 +198,8 @@
 # --- ARM: GCC 11.4 scrambles vld1_s8_x4 -------------------------------------
 # Single rows times packed Q8_0 or Q1_0 weights came out wrong on CPUs with i8mm.
 2	src/ggml-cpu/arch/arm/repack.cpp	CrispASR patch (no vld1_s8_x4)
+
+# --- WebAssembly: round 8-bit activations on request --------------------------
+# Upstream cuts the decimals off. CrispASR asks for rounding on every CPU backend.
+1	src/ggml-cpu/ggml-cpu.c	return quantize_row_q8_0_wasm_nearest;
+1	src/ggml-cpu/ggml-cpu.c	return quantize_row_q8_1_wasm_nearest;
