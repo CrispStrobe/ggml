@@ -171,7 +171,7 @@
 # tests/test-extra-buft-mul-mat.cpp crashes without the fix.
 1	src/ggml-cpu/amx/amx.cpp	src0->ne[2] != 1 || src0->ne[3] != 1
 1	src/ggml-cpu/amx/mmq.cpp	(char *)dst->data + dst_offset
-2	src/ggml-cpu/amx/mmq.cpp	(char *) dst->data + dst_offset
+1	src/ggml-cpu/amx/mmq.cpp	(char *) dst->data + dst_offset
 1	src/ggml-cpu/repack.cpp	op->src[1]->ne[3] == 1
 
 # --- x86: VNNI repack kernels chosen at run time, vectorized exact GELU -----
