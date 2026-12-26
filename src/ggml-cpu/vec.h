@@ -962,7 +962,75 @@ inline static void ggml_vec_relu_f16 (const int n, ggml_fp16_t * y, const ggml_f
     }
 }
 inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float * x, const float ns) { for (int i = 0; i < n; ++i) y[i] = ((x[i] > 0.f) ? x[i] : 0.f) + ns * ((x[i] < 0.0f) ? x[i] : 0.f); }
-inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i])); }
+
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#define GGML_V8_EXPF_EXACT
+
+// bits of 2^(i/32), minus i << 47
+static const uint64_t ggml_expf_exact_table[32] = {
+    0x3ff0000000000000ULL, 0x3fefd9b0d3158574ULL, 0x3fefb5586cf9890fULL, 0x3fef9301d0125b51ULL,
+    0x3fef72b83c7d517bULL, 0x3fef54873168b9aaULL, 0x3fef387a6e756238ULL, 0x3fef1e9df51fdee1ULL,
+    0x3fef06fe0a31b715ULL, 0x3feef1a7373aa9cbULL, 0x3feedea64c123422ULL, 0x3feece086061892dULL,
+    0x3feebfdad5362a27ULL, 0x3feeb42b569d4f82ULL, 0x3feeab07dd485429ULL, 0x3feea47eb03a5585ULL,
+    0x3feea09e667f3bcdULL, 0x3fee9f75e8ec5f74ULL, 0x3feea11473eb0187ULL, 0x3feea589994cce13ULL,
+    0x3feeace5422aa0dbULL, 0x3feeb737b0cdc5e5ULL, 0x3feec49182a3f090ULL, 0x3feed503b23e255dULL,
+    0x3feee89f995ad3adULL, 0x3feeff76f2fb5e47ULL, 0x3fef199bdd85529cULL, 0x3fef3720dcef9069ULL,
+    0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL, 0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL,
+};
+
+// The same bits as glibc's expf on a CPU with FMA: its formula in double precision, eight values at a time.
+// ggml_v_expf is faster, but it differs from expf in the last bits.
+inline static __m256 ggml_v8_expf_exact(__m256 x) {
+    // beyond this range the result is 0 or infinity; NaN stays NaN
+    x = _mm256_max_ps(_mm256_set1_ps(-104.0f), _mm256_min_ps(_mm256_set1_ps(104.0f), x));
+#if defined(__AVX512F__)
+    const __m512d xd    = _mm512_cvtps_pd(x);
+    const __m512d scale = _mm512_set1_pd(0x1.71547652b82fep+0 * 32);
+    const __m512d shift = _mm512_set1_pd(0x1.8p+52);
+    const __m512d ks = _mm512_fmadd_pd(scale, xd, shift);
+    const __m512i ki = _mm512_castpd_si512(ks);
+    const __m512d r  = _mm512_fmsub_pd(scale, xd, _mm512_sub_pd(ks, shift));
+    const uint64_t * table = ggml_expf_exact_table;
+    const __m512i lo = _mm512_permutex2var_epi64(_mm512_loadu_si512(table),      ki, _mm512_loadu_si512(table + 8));
+    const __m512i hi = _mm512_permutex2var_epi64(_mm512_loadu_si512(table + 16), ki, _mm512_loadu_si512(table + 24));
+    const __m512i t  = _mm512_mask_blend_epi64(_mm512_test_epi64_mask(ki, _mm512_set1_epi64(16)), lo, hi);
+    const __m512d s  = _mm512_castsi512_pd(_mm512_add_epi64(t, _mm512_slli_epi64(ki, 47)));
+    const __m512d z  = _mm512_fmadd_pd(_mm512_set1_pd(0x1.c6af84b912394p-5 / 32768), r, _mm512_set1_pd(0x1.ebfce50fac4f3p-3 / 1024));
+    const __m512d y  = _mm512_fmadd_pd(_mm512_set1_pd(0x1.62e42ff0c52d6p-1 / 32), r, _mm512_set1_pd(1.0));
+    return _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_fmadd_pd(z, _mm512_mul_pd(r, r), y), s));
+#else
+    const __m256d scale = _mm256_set1_pd(0x1.71547652b82fep+0 * 32);
+    const __m256d shift = _mm256_set1_pd(0x1.8p+52);
+    __m128 out[2];
+    for (int i = 0; i < 2; i++) {
+        const __m256d xd = _mm256_cvtps_pd(i ? _mm256_extractf128_ps(x, 1) : _mm256_castps256_ps128(x));
+        const __m256d ks = _mm256_fmadd_pd(scale, xd, shift);
+        const __m256i ki = _mm256_castpd_si256(ks);
+        const __m256d r  = _mm256_fmsub_pd(scale, xd, _mm256_sub_pd(ks, shift));
+        const __m256i t  = _mm256_i64gather_epi64((const long long *) ggml_expf_exact_table, _mm256_and_si256(ki, _mm256_set1_epi64x(31)), 8);
+        const __m256d s  = _mm256_castsi256_pd(_mm256_add_epi64(t, _mm256_slli_epi64(ki, 47)));
+        const __m256d z  = _mm256_fmadd_pd(_mm256_set1_pd(0x1.c6af84b912394p-5 / 32768), r, _mm256_set1_pd(0x1.ebfce50fac4f3p-3 / 1024));
+        const __m256d y  = _mm256_fmadd_pd(_mm256_set1_pd(0x1.62e42ff0c52d6p-1 / 32), r, _mm256_set1_pd(1.0));
+        out[i] = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_fmadd_pd(z, _mm256_mul_pd(r, r), y), s));
+    }
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(out[0]), out[1], 1);
+#endif
+}
+#endif
+
+inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(GGML_V8_EXPF_EXACT)
+    const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) {
+        const __m256 e = ggml_v8_expf_exact(_mm256_xor_ps(_mm256_loadu_ps(x + i), sign));
+        _mm256_storeu_ps(y + i, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+}
 inline static void ggml_vec_sigmoid_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(1.f / (1.f + expf(-GGML_CPU_FP16_TO_FP32(x[i]))));
@@ -1729,7 +1797,15 @@ inline static void ggml_vec_geglu_quick_f16(const int n, ggml_fp16_t * y, const 
 }
 
 inline static void ggml_vec_siglu_f32(const int n, float * y, const float * x, const float * g) {
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(GGML_V8_EXPF_EXACT)
+    const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) {
+        const __m256 e = ggml_v8_expf_exact(_mm256_xor_ps(_mm256_loadu_ps(x + i), sign));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_div_ps(one, _mm256_add_ps(one, e)), _mm256_loadu_ps(g + i)));
+    }
+#endif
+    for (; i < n; ++i) {
         y[i] = (1.0f / (1.0f + expf(-x[i]))) * g[i];
     }
 }
@@ -1753,6 +1829,52 @@ inline static void ggml_vec_geglu_quick_bf16(const int n, ggml_bf16_t * y, const
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_FP32_TO_BF16(ggml_gelu_quick_f32(GGML_BF16_TO_FP32(x[i])) * GGML_BF16_TO_FP32(g[i]));
     }
+}
+
+// sum of the squares, added up in double precision
+inline static ggml_float ggml_vec_sumsq_f32(const int n, const float * x) {
+    ggml_float sum = 0.0;
+    int i = 0;
+#if defined(__AVX512F__)
+    __m512d s0 = _mm512_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 31 < n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(x + i),      x1 = _mm256_loadu_ps(x + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(x + i + 16), x3 = _mm256_loadu_ps(x + i + 24);
+        s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm256_mul_ps(x0, x0)));
+        s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm256_mul_ps(x1, x1)));
+        s2 = _mm512_add_pd(s2, _mm512_cvtps_pd(_mm256_mul_ps(x2, x2)));
+        s3 = _mm512_add_pd(s3, _mm512_cvtps_pd(_mm256_mul_ps(x3, x3)));
+    }
+    sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
+#elif defined(__AVX__)
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 15 < n; i += 16) {
+        const __m128 x0 = _mm_loadu_ps(x + i),     x1 = _mm_loadu_ps(x + i + 4);
+        const __m128 x2 = _mm_loadu_ps(x + i + 8), x3 = _mm_loadu_ps(x + i + 12);
+        s0 = _mm256_add_pd(s0, _mm256_cvtps_pd(_mm_mul_ps(x0, x0)));
+        s1 = _mm256_add_pd(s1, _mm256_cvtps_pd(_mm_mul_ps(x1, x1)));
+        s2 = _mm256_add_pd(s2, _mm256_cvtps_pd(_mm_mul_ps(x2, x2)));
+        s3 = _mm256_add_pd(s3, _mm256_cvtps_pd(_mm_mul_ps(x3, x3)));
+    }
+    s0 = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+    const __m128d s = _mm_add_pd(_mm256_castpd256_pd128(s0), _mm256_extractf128_pd(s0, 1));
+    sum = _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    float64x2_t s0 = vdupq_n_f64(0), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 7 < n; i += 8) {
+        const float32x4_t x0 = vld1q_f32(x + i), x1 = vld1q_f32(x + i + 4);
+        const float32x4_t p0 = vmulq_f32(x0, x0), p1 = vmulq_f32(x1, x1);
+        s0 = vaddq_f64(s0, vcvt_f64_f32(vget_low_f32(p0)));
+        s1 = vaddq_f64(s1, vcvt_high_f64_f32(p0));
+        s2 = vaddq_f64(s2, vcvt_f64_f32(vget_low_f32(p1)));
+        s3 = vaddq_f64(s3, vcvt_high_f64_f32(p1));
+    }
+    sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+#endif
+    for (; i < n; ++i) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum;
 }
 
 inline static void ggml_vec_sum_f32(const int n, float * s, const float * x) {
@@ -1804,7 +1926,55 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
 inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
     float max = -INFINITY;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX512F__)
+    if (n >= 16) {
+        __m512 m0 = _mm512_set1_ps(max), m1 = m0, m2 = m0, m3 = m0;
+        for (; i + 63 < n; i += 64) {
+            m0 = _mm512_max_ps(m0, _mm512_loadu_ps(x + i));
+            m1 = _mm512_max_ps(m1, _mm512_loadu_ps(x + i + 16));
+            m2 = _mm512_max_ps(m2, _mm512_loadu_ps(x + i + 32));
+            m3 = _mm512_max_ps(m3, _mm512_loadu_ps(x + i + 48));
+        }
+        for (; i + 15 < n; i += 16) {
+            m0 = _mm512_max_ps(m0, _mm512_loadu_ps(x + i));
+        }
+        max = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3)));
+    }
+#elif defined(__AVX__)
+    if (n >= 8) {
+        __m256 m0 = _mm256_set1_ps(max), m1 = m0, m2 = m0, m3 = m0;
+        for (; i + 31 < n; i += 32) {
+            m0 = _mm256_max_ps(m0, _mm256_loadu_ps(x + i));
+            m1 = _mm256_max_ps(m1, _mm256_loadu_ps(x + i + 8));
+            m2 = _mm256_max_ps(m2, _mm256_loadu_ps(x + i + 16));
+            m3 = _mm256_max_ps(m3, _mm256_loadu_ps(x + i + 24));
+        }
+        for (; i + 7 < n; i += 8) {
+            m0 = _mm256_max_ps(m0, _mm256_loadu_ps(x + i));
+        }
+        m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(m0), _mm256_extractf128_ps(m0, 1));
+        m   = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m   = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+        max = _mm_cvtss_f32(m);
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    if (n >= 4) {
+        float32x4_t m0 = vdupq_n_f32(max), m1 = m0, m2 = m0, m3 = m0;
+        for (; i + 15 < n; i += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(x + i));
+            m1 = vmaxq_f32(m1, vld1q_f32(x + i + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(x + i + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(x + i + 12));
+        }
+        for (; i + 3 < n; i += 4) {
+            m0 = vmaxq_f32(m0, vld1q_f32(x + i));
+        }
+        max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    }
+#endif
+    for (; i < n; ++i) {
         max = MAX(max, x[i]);
     }
     *s = max;
@@ -1819,13 +1989,14 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
 }
 
 inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
-    float max = -INFINITY;
-    int idx = 0;
-    for (int i = 0; i < n; ++i) {
-        max = MAX(max, x[i]);
-        if (max == x[i]) { idx = i; }
+    float max;
+    ggml_vec_max_f32(n, &max, x);
+    // the last one, if the maximum occurs more than once
+    int idx = n - 1;
+    while (idx > 0 && x[idx] != max) {
+        --idx;
     }
-    *s = idx;
+    *s = MAX(idx, 0);
 }
 
 #ifdef __cplusplus
