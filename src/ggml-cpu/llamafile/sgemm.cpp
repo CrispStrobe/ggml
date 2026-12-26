@@ -59,6 +59,9 @@
 #include "ggml-cpu.h"
 #include "ggml-quants.h"
 #include "simd-mappings.h"
+#if defined(__wasm_simd128__) // CrispASR patch (WASM quantized products)
+#include "sgemm-wasm.h"
+#endif
 
 #include <array>
 #include <type_traits>
@@ -4685,6 +4688,25 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 
     if (Ctype != GGML_TYPE_F32)
         return false;
+
+#if defined(__wasm_simd128__) // CrispASR patch (WASM quantized products)
+    if (m >= ggml_wasm_q::ROWS && (Btype == GGML_TYPE_Q8_0 || Btype == GGML_TYPE_Q8_1)) {
+        const auto run = [&](auto min, const auto * a, const auto * b) {
+            ggml_wasm_q::matmul<min.value>(m, n, k, a, lda, b, ldb, (float *)C, ldc, params->ith, params->nth);
+            return true;
+        };
+        const auto * b0 = (const block_q8_0 *)B;
+        const auto * b1 = (const block_q8_1 *)B;
+        switch (Atype) {
+            case GGML_TYPE_Q8_0: return run(std::false_type{}, (const block_q8_0 *)A, b0);
+            case GGML_TYPE_Q4_0: return run(std::false_type{}, (const block_q4_0 *)A, b0);
+            case GGML_TYPE_Q5_0: return run(std::false_type{}, (const block_q5_0 *)A, b0);
+            case GGML_TYPE_Q4_1: return run(std::true_type{},  (const block_q4_1 *)A, b1);
+            case GGML_TYPE_Q5_1: return run(std::true_type{},  (const block_q5_1 *)A, b1);
+            default: return false;
+        }
+    }
+#endif
 
     switch (Atype) {
 
