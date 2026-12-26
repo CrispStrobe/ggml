@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "vec.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -174,6 +175,24 @@ inline void vec_unary_op<op_sin, float, float>(int64_t n, float * y, const float
 template <>
 inline void vec_unary_op<op_cos, float, float>(int64_t n, float * y, const float * x) {
     vec_sincos_f32<true>(n, y, x);
+}
+
+template <>
+inline void vec_unary_op<op_sigmoid, float, float>(int64_t n, float * y, const float * x) {
+    ggml_vec_sigmoid_f32((int) n, y, x);
+}
+
+template <>
+inline void vec_unary_op<op_exp, float, float>(int64_t n, float * y, const float * x) {
+    int64_t i = 0;
+#if defined(GGML_V8_EXPF_EXACT)
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(y + i, ggml_v8_expf_exact(_mm256_loadu_ps(x + i)));
+    }
+#endif
+    for (; i < n; i++) {
+        y[i] = expf(x[i]);
+    }
 }
 
 template <float (*op)(float), typename src0_t, typename dst_t>

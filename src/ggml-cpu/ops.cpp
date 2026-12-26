@@ -4,6 +4,7 @@
 #include "ggml-impl.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
+#include "simd-transpose.h"
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
@@ -4532,11 +4533,7 @@ static void ggml_compute_forward_rms_norm_f32(
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-                ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
+                const ggml_float sum = ggml_vec_sumsq_f32(ne00, x);
 
                 const float mean  = sum/ne00;
                 const float scale = 1.0f/sqrtf(mean + eps);
@@ -9803,22 +9800,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // Pack K tile transposed: K_f32[dk][kv] so kv is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on whole vectors
-            if (kv_tile < kv_cols) {
-                memset(K_f32, 0, DK * kv_cols * sizeof(float));
-            }
+            const void * k_rows[KV_TILE_SZ];
             for (int tk = 0; tk < kv_tile; tk++) {
-                const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
-                if (kv_type == GGML_TYPE_F16) {
-                    const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
-                    for (int64_t dk = 0; dk < DK; dk++) {
-                        K_f32[dk * kv_cols + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
-                    }
-                } else {
-                    const float * k_f32_src = (const float *)k_data;
-                    for (int64_t dk = 0; dk < DK; dk++) {
-                        K_f32[dk * kv_cols + tk] = k_f32_src[dk];
-                    }
-                }
+                k_rows[tk] = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
+            }
+            if (kv_type == GGML_TYPE_F16) {
+                simd_transpose_rows(K_f32, kv_cols, (const ggml_fp16_t * const *)k_rows, kv_tile, DK);
+            } else {
+                simd_transpose_rows(K_f32, kv_cols, (const float * const *)k_rows, kv_tile, DK);
             }
             memset(KQ, 0, tile_rows * kv_cols * sizeof(float));
             simd_gemm(KQ, (const float *)Q_q, K_f32, tile_rows, DK, kv_cols);
