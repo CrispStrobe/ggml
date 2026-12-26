@@ -210,3 +210,8 @@
 # for 262144 nodes, committed at once on Windows and in WebAssembly. tests/test-sched-memory.cpp.
 4	src/ggml-backend.cpp	ggml_backend_sched_tensor_ctx(sched)
 1	src/ggml-backend.cpp	ggml_backend_sched_backend_ids_grow(sched, graph_size);
+
+# --- WebAssembly: F32 block kernel --------------------------------------------
+# Upstream has none, so matrix products and convolutions fall back to one dot product per value, half as
+# fast. tests/test-mul-mat-f32.cpp.
+5	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (tinyBLAS WASM)

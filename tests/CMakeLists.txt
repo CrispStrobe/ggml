@@ -190,6 +190,15 @@ if (NOT GGML_BACKEND_DL)
         "GGML_CPU_EAGER_UE4M3_LUT=1;LLVM_PROFILE_FILE=test-quantize-fns-eager-ue4m3.profraw")
 
     #
+    # test-mul-mat-f32
+
+    set(TEST_TARGET test-mul-mat-f32)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+    set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
+
+    #
     # test-sched-memory
 
     set(TEST_TARGET test-sched-memory)

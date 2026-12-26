@@ -126,6 +126,14 @@ inline float32x4_t sub(float32x4_t x, float32x4_t y) { return vec_sub(x, y); }
 inline float32x4_t mul(float32x4_t x, float32x4_t y) { return vec_mul(x, y); }
 #endif
 
+// CrispASR patch (tinyBLAS WASM) — MUST RE-APPLY after ggml bump. Upstream has no F32 block kernel for
+// WASM SIMD, so every F32 matrix product and convolution in a browser went through one dot product per value.
+#if defined(__wasm_simd128__)
+inline v128_t add(v128_t x, v128_t y) { return wasm_f32x4_add(x, y); }
+inline v128_t sub(v128_t x, v128_t y) { return wasm_f32x4_sub(x, y); }
+inline v128_t mul(v128_t x, v128_t y) { return wasm_f32x4_mul(x, y); }
+#endif
+
 #if defined(__MMA__)
 typedef vector unsigned char vec_t;
 typedef __vector_quad acc_t;
@@ -254,6 +262,13 @@ inline float hsum(float32x4_t x) {
 }
 #endif
 
+#if defined(__wasm_simd128__) // CrispASR patch (tinyBLAS WASM)
+inline float hsum(v128_t x) {
+    x = wasm_f32x4_add(x, wasm_i32x4_shuffle(x, x, 2, 3, 0, 1));
+    return wasm_f32x4_extract_lane(x, 0) + wasm_f32x4_extract_lane(x, 1);
+}
+#endif
+
 #if defined(__SSE__) || defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
 inline float hsum(__m128 x) {
 #if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
@@ -306,6 +321,20 @@ inline float hsum(vfloat32m8_t x) {
 // VECTORIZED MEMORY LOADING
 
 template <typename T, typename U> T load(const U *);
+
+#if defined(__wasm_simd128__) // CrispASR patch (tinyBLAS WASM)
+template <> inline v128_t load(const float * p) {
+    return wasm_v128_load(p);
+}
+template <typename T> inline T load_partial(const float * p, int64_t n);
+template <> inline v128_t load_partial(const float * p, int64_t n) {
+    float tmp[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int64_t i = 0; i < n; ++i) {
+        tmp[i] = p[i];
+    }
+    return wasm_v128_load(tmp);
+}
+#endif
 
 #if defined(__ARM_NEON)
 template <> inline float32x4_t load(const float *p) {
@@ -578,7 +607,7 @@ class tinyBLAS {
     }
 
     bool matmul(int64_t m, int64_t n) {
-#if !defined(__AVX__) && !defined(__AVX2__) && !defined(__AVX512F__)
+#if !defined(__AVX__) && !defined(__AVX2__) && !defined(__AVX512F__) && !defined(__wasm_simd128__)
         if (k % KN != 0)
             return false;
 #endif
@@ -597,6 +626,19 @@ class tinyBLAS {
         if (m % 4 == 0) {
             const int64_t SIZE_N = BLOCK_SIZE<6>(n);
             mnpack<4, 6, 1>(m, n, SIZE_N, 12);
+            return true;
+        }
+#elif defined(__wasm_simd128__) // CrispASR patch (tinyBLAS WASM)
+        // Without a fused multiply-add every product needs a register of its own: 4x3 takes 17 of 16, and
+        // is 10% slower than 4x2.
+        if (m % 16 == 0 && (m/16 >= params->nth)) {
+            const int64_t SIZE_N = BLOCK_SIZE<2>(n);
+            mnpack<4, 2, 4>(m, n, SIZE_N, 36);
+            return true;
+        }
+        if (m % 4 == 0) {
+            const int64_t SIZE_N = BLOCK_SIZE<2>(n);
+            mnpack<4, 2, 1>(m, n, SIZE_N, 36);
             return true;
         }
 #else  // VECTOR_REGISTERS == 16
@@ -693,7 +735,7 @@ class tinyBLAS {
                 }
             }
         }
-#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
+#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__wasm_simd128__)
         const int64_t rem = k % KN;
         if (rem != 0) {
             V Av[RM];
@@ -4661,6 +4703,12 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             params->ith, params->nth};
         tb.matmul(m, n);
         return true;
+#elif defined(__wasm_simd128__) // CrispASR patch (tinyBLAS WASM)
+        tinyBLAS<4, v128_t, v128_t, float, float, float> tb{ params,
+            k, (const float *)A, lda,
+            (const float *)B, ldb,
+            (float *)C, ldc};
+        return tb.matmul(m, n);
 #elif defined(__riscv_v)
     #if LMUL == 1
         tinyBLAS_RVV<vfloat32m1_t, vfloat32m1_t, float, float, float> tb{ params,
