@@ -962,7 +962,75 @@ inline static void ggml_vec_relu_f16 (const int n, ggml_fp16_t * y, const ggml_f
     }
 }
 inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float * x, const float ns) { for (int i = 0; i < n; ++i) y[i] = ((x[i] > 0.f) ? x[i] : 0.f) + ns * ((x[i] < 0.0f) ? x[i] : 0.f); }
-inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i])); }
+
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#define GGML_V8_EXPF_EXACT
+
+// bits of 2^(i/32), minus i << 47
+static const uint64_t ggml_expf_exact_table[32] = {
+    0x3ff0000000000000ULL, 0x3fefd9b0d3158574ULL, 0x3fefb5586cf9890fULL, 0x3fef9301d0125b51ULL,
+    0x3fef72b83c7d517bULL, 0x3fef54873168b9aaULL, 0x3fef387a6e756238ULL, 0x3fef1e9df51fdee1ULL,
+    0x3fef06fe0a31b715ULL, 0x3feef1a7373aa9cbULL, 0x3feedea64c123422ULL, 0x3feece086061892dULL,
+    0x3feebfdad5362a27ULL, 0x3feeb42b569d4f82ULL, 0x3feeab07dd485429ULL, 0x3feea47eb03a5585ULL,
+    0x3feea09e667f3bcdULL, 0x3fee9f75e8ec5f74ULL, 0x3feea11473eb0187ULL, 0x3feea589994cce13ULL,
+    0x3feeace5422aa0dbULL, 0x3feeb737b0cdc5e5ULL, 0x3feec49182a3f090ULL, 0x3feed503b23e255dULL,
+    0x3feee89f995ad3adULL, 0x3feeff76f2fb5e47ULL, 0x3fef199bdd85529cULL, 0x3fef3720dcef9069ULL,
+    0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL, 0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL,
+};
+
+// The same bits as glibc's expf on a CPU with FMA: its formula in double precision, eight values at a time.
+// ggml_v_expf is faster, but it differs from expf in the last bits.
+inline static __m256 ggml_v8_expf_exact(__m256 x) {
+    // beyond this range the result is 0 or infinity; NaN stays NaN
+    x = _mm256_max_ps(_mm256_set1_ps(-104.0f), _mm256_min_ps(_mm256_set1_ps(104.0f), x));
+#if defined(__AVX512F__)
+    const __m512d xd    = _mm512_cvtps_pd(x);
+    const __m512d scale = _mm512_set1_pd(0x1.71547652b82fep+0 * 32);
+    const __m512d shift = _mm512_set1_pd(0x1.8p+52);
+    const __m512d ks = _mm512_fmadd_pd(scale, xd, shift);
+    const __m512i ki = _mm512_castpd_si512(ks);
+    const __m512d r  = _mm512_fmsub_pd(scale, xd, _mm512_sub_pd(ks, shift));
+    const uint64_t * table = ggml_expf_exact_table;
+    const __m512i lo = _mm512_permutex2var_epi64(_mm512_loadu_si512(table),      ki, _mm512_loadu_si512(table + 8));
+    const __m512i hi = _mm512_permutex2var_epi64(_mm512_loadu_si512(table + 16), ki, _mm512_loadu_si512(table + 24));
+    const __m512i t  = _mm512_mask_blend_epi64(_mm512_test_epi64_mask(ki, _mm512_set1_epi64(16)), lo, hi);
+    const __m512d s  = _mm512_castsi512_pd(_mm512_add_epi64(t, _mm512_slli_epi64(ki, 47)));
+    const __m512d z  = _mm512_fmadd_pd(_mm512_set1_pd(0x1.c6af84b912394p-5 / 32768), r, _mm512_set1_pd(0x1.ebfce50fac4f3p-3 / 1024));
+    const __m512d y  = _mm512_fmadd_pd(_mm512_set1_pd(0x1.62e42ff0c52d6p-1 / 32), r, _mm512_set1_pd(1.0));
+    return _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_fmadd_pd(z, _mm512_mul_pd(r, r), y), s));
+#else
+    const __m256d scale = _mm256_set1_pd(0x1.71547652b82fep+0 * 32);
+    const __m256d shift = _mm256_set1_pd(0x1.8p+52);
+    __m128 out[2];
+    for (int i = 0; i < 2; i++) {
+        const __m256d xd = _mm256_cvtps_pd(i ? _mm256_extractf128_ps(x, 1) : _mm256_castps256_ps128(x));
+        const __m256d ks = _mm256_fmadd_pd(scale, xd, shift);
+        const __m256i ki = _mm256_castpd_si256(ks);
+        const __m256d r  = _mm256_fmsub_pd(scale, xd, _mm256_sub_pd(ks, shift));
+        const __m256i t  = _mm256_i64gather_epi64((const long long *) ggml_expf_exact_table, _mm256_and_si256(ki, _mm256_set1_epi64x(31)), 8);
+        const __m256d s  = _mm256_castsi256_pd(_mm256_add_epi64(t, _mm256_slli_epi64(ki, 47)));
+        const __m256d z  = _mm256_fmadd_pd(_mm256_set1_pd(0x1.c6af84b912394p-5 / 32768), r, _mm256_set1_pd(0x1.ebfce50fac4f3p-3 / 1024));
+        const __m256d y  = _mm256_fmadd_pd(_mm256_set1_pd(0x1.62e42ff0c52d6p-1 / 32), r, _mm256_set1_pd(1.0));
+        out[i] = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_fmadd_pd(z, _mm256_mul_pd(r, r), y), s));
+    }
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(out[0]), out[1], 1);
+#endif
+}
+#endif
+
+inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(GGML_V8_EXPF_EXACT)
+    const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) {
+        const __m256 e = ggml_v8_expf_exact(_mm256_xor_ps(_mm256_loadu_ps(x + i), sign));
+        _mm256_storeu_ps(y + i, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+}
 inline static void ggml_vec_sigmoid_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(1.f / (1.f + expf(-GGML_CPU_FP16_TO_FP32(x[i]))));
@@ -1729,7 +1797,15 @@ inline static void ggml_vec_geglu_quick_f16(const int n, ggml_fp16_t * y, const 
 }
 
 inline static void ggml_vec_siglu_f32(const int n, float * y, const float * x, const float * g) {
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(GGML_V8_EXPF_EXACT)
+    const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) {
+        const __m256 e = ggml_v8_expf_exact(_mm256_xor_ps(_mm256_loadu_ps(x + i), sign));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_div_ps(one, _mm256_add_ps(one, e)), _mm256_loadu_ps(g + i)));
+    }
+#endif
+    for (; i < n; ++i) {
         y[i] = (1.0f / (1.0f + expf(-x[i]))) * g[i];
     }
 }
