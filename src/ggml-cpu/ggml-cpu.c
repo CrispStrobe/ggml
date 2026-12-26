@@ -1334,6 +1334,9 @@ static ggml_from_float_t ggml_cpu_from_float_for_plan(
     if (params->wasm_q8_0_round && type == GGML_TYPE_Q8_0) {
         return quantize_row_q8_0_wasm_nearest;
     }
+    if (params->wasm_q8_0_round && type == GGML_TYPE_Q8_1) {
+        return quantize_row_q8_1_wasm_nearest;
+    }
 #else
     GGML_UNUSED(params);
 #endif

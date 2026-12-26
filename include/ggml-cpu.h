@@ -23,7 +23,7 @@ extern "C" {
         // use only reference implementations
         bool use_ref;
 
-        // Opt-in WASM SIMD Q8_0 nearest-even activation rounding. False preserves
+        // Opt-in WASM SIMD Q8_0 and Q8_1 nearest-even activation rounding. False preserves
         // the legacy converter. Snapshotted by backend plans; no effect elsewhere.
         bool wasm_q8_0_round;
     };

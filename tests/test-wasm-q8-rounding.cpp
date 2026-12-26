@@ -43,6 +43,15 @@ static void converter_controls() {
     block_q8_0 zero{};
     require(std::memcmp(&legacy, &zero, sizeof zero) == 0, "legacy zero block");
     require(std::memcmp(&nearest, &zero, sizeof zero) == 0, "nearest zero block");
+    // Q8_1 (activations of Q4_1 and Q5_1 weights): the same values, and their sum.
+    input[0] = 127.0f;
+    input[1] = 1.6f; input[2] = -1.6f; input[3] = 1.6f;
+    block_q8_1 legacy1{}, nearest1{};
+    quantize_row_q8_1(input.data(), &legacy1, 32);
+    quantize_row_q8_1_wasm_nearest(input.data(), &nearest1, 32);
+    require(legacy1.qs[1] == 1 && ggml_fp16_to_fp32(legacy1.s) == 128.0f, "legacy Q8_1 truncation and sum");
+    require(nearest1.qs[1] == 2 && nearest1.qs[2] == -2, "nearest Q8_1 rounding");
+    require(ggml_fp16_to_fp32(nearest1.s) == 129.0f, "nearest Q8_1 sum");
     std::printf("{\"control\":\"converter\",\"passed\":true}\n");
 }
 
