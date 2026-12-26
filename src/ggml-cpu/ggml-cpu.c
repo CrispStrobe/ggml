@@ -3728,6 +3728,11 @@ void ggml_cpu_fp16_to_fp32(const ggml_fp16_t * x, float * y, int64_t n) {
         _mm_storeu_ps(y + i, y_vec);
     }
 
+#elif defined(__wasm_simd128__) // CrispASR patch (WASM F16 load)
+    for (; i + 3 < n; i += 4) {
+        wasm_v128_store(y + i, __wasm_f16x4_load(x + i));
+    }
+
 #elif defined(__riscv_v) && defined(__riscv_zvfhmin)
     // calculate step size
     const int epr = __riscv_vsetvlmax_e16m2();

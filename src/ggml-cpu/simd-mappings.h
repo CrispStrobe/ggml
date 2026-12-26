@@ -872,15 +872,14 @@ static inline unsigned char ggml_endian_byte(int i) {
 #define GGML_F16_STEP 16
 #define GGML_F16_EPR  4
 
+// CrispASR patch (WASM F16 load): four at once instead of four table lookups.
 inline static v128_t __wasm_f16x4_load(const ggml_fp16_t * p) {
-    float tmp[4];
-
-    tmp[0] = GGML_CPU_FP16_TO_FP32(p[0]);
-    tmp[1] = GGML_CPU_FP16_TO_FP32(p[1]);
-    tmp[2] = GGML_CPU_FP16_TO_FP32(p[2]);
-    tmp[3] = GGML_CPU_FP16_TO_FP32(p[3]);
-
-    return wasm_v128_load(tmp);
+    const v128_t h   = wasm_u32x4_load16x4(p);
+    const v128_t mag = wasm_i32x4_shl(wasm_v128_and(h, wasm_i32x4_splat(0x7fff)), 13);
+    // The exponent is 112 too small. Multiplying puts it right for subnormal numbers too.
+    const v128_t f   = wasm_f32x4_mul(mag, wasm_f32x4_splat(0x1p112f));
+    const v128_t inf = wasm_v128_and(wasm_i32x4_ge(mag, wasm_i32x4_splat(0x7c00 << 13)), wasm_i32x4_splat(0x7f800000));
+    return wasm_v128_or(wasm_v128_or(f, inf), wasm_i32x4_shl(wasm_v128_and(h, wasm_i32x4_splat(0x8000)), 16));
 }
 
 inline static void __wasm_f16x4_store(ggml_fp16_t * p, v128_t x) {
