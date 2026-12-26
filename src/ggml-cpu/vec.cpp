@@ -444,6 +444,16 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
         acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vld1_f16((const __fp16 *)(x + i))), vld1q_f32(y + i));
     }
     sumf = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+#elif defined(__wasm_simd128__) // CrispASR patch (WASM F16 load)
+    v128_t acc0 = wasm_f32x4_splat(0.0f);
+    v128_t acc1 = wasm_f32x4_splat(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        acc0 = wasm_f32x4_add(acc0, wasm_f32x4_mul(__wasm_f16x4_load(x + i + 0), wasm_v128_load(y + i + 0)));
+        acc1 = wasm_f32x4_add(acc1, wasm_f32x4_mul(__wasm_f16x4_load(x + i + 4), wasm_v128_load(y + i + 4)));
+    }
+    acc0 = wasm_f32x4_add(acc0, acc1);
+    sumf = wasm_f32x4_extract_lane(acc0, 0) + wasm_f32x4_extract_lane(acc0, 1) +
+           wasm_f32x4_extract_lane(acc0, 2) + wasm_f32x4_extract_lane(acc0, 3);
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k

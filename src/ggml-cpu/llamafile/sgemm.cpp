@@ -56,6 +56,7 @@
 #include "sgemm.h"
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
+#include "ggml-cpu.h"
 #include "ggml-quants.h"
 #include "simd-mappings.h"
 
@@ -677,6 +678,21 @@ class tinyBLAS {
         return false;
     }
 
+    // CrispASR patch (tinyBLAS WASM F16): the whole product on the calling thread.
+    void matmul_here(int64_t m, int64_t n) {
+        constexpr int64_t BN = 24;
+        for (int64_t j0 = 0; j0 < n; j0 += BN) {
+            const int64_t j1 = j0 + BN < n ? j0 + BN : n;
+            int64_t       i  = 0;
+            for (; i + 4 <= m; i += 4) {
+                columns_here<4>(i, j0, j1);
+            }
+            for (; i < m; ++i) {
+                columns_here<1>(i, j0, j1);
+            }
+        }
+    }
+
   private:
     // CrispASR patch (tinyBLAS leftover rows): RM rows from ii on, the columns shared between the threads.
     // No barrier is needed here: whatever runs next starts with one.
@@ -690,6 +706,16 @@ class tinyBLAS {
         }
         for (; jj < j1; ++jj) {
             gemm_bloc<RM, 1>(ii, jj);
+        }
+    }
+
+    template <int RM>
+    void columns_here(int64_t i, int64_t j, int64_t j1) {
+        for (; j + 2 <= j1; j += 2) {
+            gemm_bloc<RM, 2>(i, j);
+        }
+        if (j < j1) {
+            gemm_bloc<RM, 1>(i, j);
         }
     }
 
@@ -4862,6 +4888,27 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 (const ggml_fp16_t *)B, ldb,
                 (float *)C, ldc};
             return tb.matmul(m, n);
+        }
+#elif defined(__wasm_simd128__) // CrispASR patch (tinyBLAS WASM F16)
+        // WASM has no instruction for F16. Widen 16 rows once and use them for every column.
+        if (Btype == GGML_TYPE_F32) {
+            constexpr int64_t  ROWS   = 16;
+            const int64_t      chunks = (m + ROWS - 1) / ROWS;
+            const int64_t      c1     = chunks * (params->ith + 1) / params->nth;
+            std::vector<float> wide(ROWS * k);
+            for (int64_t c = chunks * params->ith / params->nth; c < c1; ++c) {
+                const int64_t i0   = c * ROWS;
+                const int64_t rows = m - i0 < ROWS ? m - i0 : ROWS;
+                for (int64_t i = 0; i < rows; ++i) {
+                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)A + (i0 + i) * lda, wide.data() + i * k, k);
+                }
+                tinyBLAS<4, v128_t, v128_t, float, float, float> tb{ params,
+                    k, wide.data(), k,
+                    (const float *)B, ldb,
+                    (float *)C + i0, ldc};
+                tb.matmul_here(rows, n);
+            }
+            return true;
         }
 #elif defined(__riscv_zvfh)
         if (Btype == GGML_TYPE_F16) {
