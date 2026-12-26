@@ -1064,12 +1064,12 @@ struct acc_C {};
 
 template <bool is_acc>
 struct acc_C<block_q8_0, block_q4_0, is_acc> {
-    static void apply(float * RESTRICT C, int ldc, const int32_t * RESTRICT tile, const block_q8_0 * A, int lda, const void * packed_B, int nr) {
+    static void apply(float * RESTRICT C, int ldc, const int32_t * RESTRICT tile, const block_q8_0 * /*A*/, int /*lda*/, const float * RESTRICT d1, const void * packed_B, int nr) {
         const int offset = TILE_N * TILE_K / 2;
         const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const char *)packed_B + offset)));
 
         for (int m = 0; m < nr; ++m) {
-            const __m512 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[m * lda].d));
+            const __m512 vd1 = _mm512_set1_ps(d1[m]);
             const __m512 vtile = _mm512_cvtepi32_ps(_mm512_loadu_si512(tile + m * TILE_N));
 
             __m512 vsum;
@@ -1086,13 +1086,13 @@ struct acc_C<block_q8_0, block_q4_0, is_acc> {
 
 template <bool is_acc>
 struct acc_C<block_q8_1, block_q4_1, is_acc> {
-    static void apply(float * RESTRICT C, int ldc, const int32_t * RESTRICT tile, const block_q8_1 * A, int lda, const void * packed_B, int nr) {
+    static void apply(float * RESTRICT C, int ldc, const int32_t * RESTRICT tile, const block_q8_1 * A, int lda, const float * RESTRICT d1, const void * packed_B, int nr) {
         const int offset = TILE_N * TILE_K / 2;
         const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const char *)packed_B + offset)));
         const __m512 vm0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const char *)packed_B + offset + TILE_N * sizeof(ggml_half))));
 
         for (int m = 0; m < nr; ++m) {
-            const __m512 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[m * lda].d));
+            const __m512 vd1 = _mm512_set1_ps(d1[m]);
             const __m512 vs1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[m * lda].s));
             const __m512 vtile = _mm512_cvtepi32_ps(_mm512_loadu_si512(tile + m * TILE_N));
 
@@ -1111,12 +1111,12 @@ struct acc_C<block_q8_1, block_q4_1, is_acc> {
 
 template <bool is_acc>
 struct acc_C<block_q8_0, block_q8_0, is_acc> {
-    static void apply(float * RESTRICT C, int ldc, const int32_t * RESTRICT tile, const block_q8_0 * A, int lda, const void * packed_B, int nr) {
+    static void apply(float * RESTRICT C, int ldc, const int32_t * RESTRICT tile, const block_q8_0 * /*A*/, int /*lda*/, const float * RESTRICT d1, const void * packed_B, int nr) {
         const int offset = TILE_N * TILE_K;
         const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const char *)packed_B + offset)));
 
         for (int m = 0; m < nr; ++m) {
-            const __m512 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[m * lda].d));
+            const __m512 vd1 = _mm512_set1_ps(d1[m]);
             const __m512 vtile = _mm512_cvtepi32_ps(_mm512_loadu_si512(tile + m * TILE_N));
 
             __m512 vsum;
@@ -2005,7 +2005,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
 
 template <typename TA, typename TB, typename TC, int BLOCK_K,
           typename std::enable_if<!is_type_qkk<TB>::value, int>::type = 0>
-void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const void * RESTRICT _B, TC * RESTRICT C, int ldc) {
+void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const void * RESTRICT _B, const float * RESTRICT D, TC * RESTRICT C, int ldc) {
     using packed_B_t = packed_B_type<TB>;
     const int TILE_SIZE = get_tile_size<TB>();
     const bool need_unpack = do_unpack<TB>::value;
@@ -2085,14 +2085,14 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
                 }
                 _tile_zero(TMM4);
                 _tile_loadd(TMM2, A[i].qs, lda);
-                acc_C<TA, TB, is_acc>::apply(C, ldc, Tile4(C_pre), &A[ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C, ldc, Tile4(C_pre), &A[ii], KB, D + ii * TILE_M, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
 
                 _tile_dpbssd(TMM4, TMM2, TMM0);
                 _tile_stored(TMM4, Tile4(C_cur), TILE_N * sizeof(int32_t));
 
                 _tile_zero(TMM5);
                 _tile_loadd(TMM3, A[TILE_M * KB + i].qs, lda);
-                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc, ldc, Tile5(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc, ldc, Tile5(C_pre), &A[TILE_M * KB + ii], KB, D + (KB + ii) * TILE_M, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
 
                 _tile_dpbssd(TMM5, TMM3, TMM0);
                 _tile_stored(TMM5, Tile5(C_cur), TILE_N * sizeof(int32_t));
@@ -2104,13 +2104,13 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
                     _tile_loadd(TMM1, B_blk1, TILE_N * VNNI_BLK);
                 }
                 _tile_zero(TMM6);
-                acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Tile6(C_pre), &A[ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Tile6(C_pre), &A[ii], KB, D + ii * TILE_M, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
 
                 _tile_dpbssd(TMM6, TMM2, TMM1);
                 _tile_stored(TMM6, Tile6(C_cur), TILE_N * sizeof(int32_t));
 
                 _tile_zero(TMM7);
-                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_pre), &A[TILE_M * KB + ii], KB, D + (KB + ii) * TILE_M, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
 
                 _tile_dpbssd(TMM7, TMM3, TMM1);
                 _tile_stored(TMM7, Tile7(C_cur), TILE_N * sizeof(int32_t));
@@ -2120,11 +2120,13 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
         }
         // final accumulation
         {
-            int ii = KB - 1;
-            acc_C<TA, TB, true>::apply(C, ldc, Tile4(C_pre), &A[ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
-            acc_C<TA, TB, true>::apply(C + TILE_M * ldc, ldc, Tile5(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
-            acc_C<TA, TB, true>::apply(C + TILE_N, ldc, Tile6(C_pre), &A[ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
-            acc_C<TA, TB, true>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+            const int ii = KB - 1;
+            GGML_DISPATCH_BOOL(ii > 0, is_acc, [&] {
+                acc_C<TA, TB, is_acc>::apply(C, ldc, Tile4(C_pre), &A[ii], KB, D + ii * TILE_M, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc, ldc, Tile5(C_pre), &A[TILE_M * KB + ii], KB, D + (KB + ii) * TILE_M, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Tile6(C_pre), &A[ii], KB, D + ii * TILE_M, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_pre), &A[TILE_M * KB + ii], KB, D + (KB + ii) * TILE_M, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+            });
         }
     } else {
         for (int i = 0; i < KB; ++i) {
@@ -2165,8 +2167,8 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
             _tile_stored(TMM6, Tile6(C_cur), TILE_N * sizeof(int32_t));
 
             GGML_DISPATCH_BOOL(i > 0, is_acc, [&] {
-                acc_C<TA, TB, is_acc>::apply(C,          ldc, Tile4(C_cur), &A[i], KB, B + PACKED_INDEX(0, i, KB, TILE_SIZE), m0);
-                acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Tile6(C_cur), &A[i], KB, B + PACKED_INDEX(1, i, KB, TILE_SIZE), m0);
+                acc_C<TA, TB, is_acc>::apply(C,          ldc, Tile4(C_cur), &A[i], KB, D + i * TILE_M, B + PACKED_INDEX(0, i, KB, TILE_SIZE), m0);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Tile6(C_cur), &A[i], KB, D + i * TILE_M, B + PACKED_INDEX(1, i, KB, TILE_SIZE), m0);
             });
 
             if (m1 != 0) {
@@ -2178,8 +2180,8 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
                 _tile_stored(TMM5, Tile5(C_cur), TILE_N * sizeof(int32_t));
                 _tile_stored(TMM7, Tile7(C_cur), TILE_N * sizeof(int32_t));
                 GGML_DISPATCH_BOOL(i > 0, is_acc, [&] {
-                    acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc,          ldc, Tile5(C_cur), &A[TILE_M * KB + i], KB, B + PACKED_INDEX(0, i, KB, TILE_SIZE), m1);
-                    acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_cur), &A[TILE_M * KB + i], KB, B + PACKED_INDEX(1, i, KB, TILE_SIZE), m1);
+                    acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc,          ldc, Tile5(C_cur), &A[TILE_M * KB + i], KB, D + (KB + i) * TILE_M, B + PACKED_INDEX(0, i, KB, TILE_SIZE), m1);
+                    acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_cur), &A[TILE_M * KB + i], KB, D + (KB + i) * TILE_M, B + PACKED_INDEX(1, i, KB, TILE_SIZE), m1);
                 });
             }
         }
@@ -2189,7 +2191,7 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
 
 template <typename TA, typename TB, typename TC, int BLOCK_K,
           typename std::enable_if<is_type_qkk<TB>::value, int>::type = 0>
-void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const void * RESTRICT _B, const float * RESTRICT /*D*/, float * RESTRICT C, int ldc) {
     static_assert(std::is_same<TA, block_q8_K>::value);
     const int TILE_SIZE = get_tile_size<TB>();
 
@@ -2321,6 +2323,27 @@ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64
     return i3 * t->nb[3] + i2 * t->nb[2];
 }
 
+// The work space holds the quantized rows of A and, for the types with one scale per TILE_K,
+// these scales as float, 16 rows next to each other: {n_batch, M/TILE_M, KB, TILE_M}. acc_C
+// needs each of them for every tile of B, and converting it there costs more than using it.
+template <typename TA, int BLOCK_K>
+struct amx_work_layout {
+    static constexpr bool has_scales = !std::is_same<TA, block_q8_K>::value;
+
+    size_t row_size;     // bytes of a row of A
+    size_t scale_offset; // bytes
+    size_t scale_stride; // floats per batch
+    size_t size;
+
+    amx_work_layout(int64_t n_batch, int M, int K) {
+        const size_t KB = K / BLOCK_K;
+        row_size     = KB * sizeof(TA);
+        scale_offset = GGML_PAD(n_batch * M * row_size, 64);
+        scale_stride = has_scales && M > 1 ? div_up(M, TILE_M) * KB * TILE_M : 0;
+        size         = scale_offset + n_batch * scale_stride * sizeof(float);
+    }
+};
+
 size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     struct ggml_tensor * src0 = dst->src[0];
 
@@ -2338,8 +2361,7 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     size_t desired_wsize = 0;
 
     GGML_DISPATCH_QTYPES(TYPE, [&] {
-        const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
-        desired_wsize = n_batch * M * row_size_A;
+        desired_wsize = amx_work_layout<vec_dot_type, blck_size>(n_batch, M, K).size;
     });
 
     return desired_wsize;
@@ -2420,9 +2442,9 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     //TODO: performance improvement: merge quant A
  // if (params->ith == 0) {
         GGML_DISPATCH_QTYPES(TYPE, [&] {
-            const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
-            const size_t desired_wsize = n_batch * M * row_size_A;
-            if (params->wsize < desired_wsize) {
+            const amx_work_layout<vec_dot_type, blck_size> work(n_batch, M, K);
+            const size_t row_size_A = work.row_size;
+            if (params->wsize < work.size) {
                 GGML_ABORT("insufficient work space size");
             }
 
@@ -2438,6 +2460,17 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     const float * A_data = (const float *)((const char *)src1->data + src1_offset);
                     char * wdata_batch = (char *)wdata + batch_idx * M * row_size_A;
                     from_float<vec_dot_type>(A_data + m * K, wdata_batch + m * row_size_A, K);
+                    if constexpr (amx_work_layout<vec_dot_type, blck_size>::has_scales) {
+                        if (M > 1) {
+                            const int KB = K / blck_size;
+                            const vec_dot_type * A = (const vec_dot_type *)(wdata_batch + m * row_size_A);
+                            float * D = (float *)((char *)wdata + work.scale_offset) + batch_idx * work.scale_stride
+                                      + (m / TILE_M) * KB * TILE_M + m % TILE_M;
+                            for (int k = 0; k < KB; ++k) {
+                                D[k * TILE_M] = GGML_CPU_FP16_TO_FP32(A[k].d);
+                            }
+                        }
+                    }
                 }
             });
         });
@@ -2486,35 +2519,58 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     const int MB = div_up(M, BLOCK_M);
     const int NB = div_up(N, BLOCK_N);
 
-    parallel_for_ggml(params, n_batch * MB * NB, [&](int begin, int end) {
+    // Split the columns of dst between the threads when that is at least as even as splitting
+    // the blocks: the last blocks of M can be much smaller than the others.
+    const int nth = params->nth;
+    const bool split_n = (int64_t)div_up(NB, nth) * n_batch * M <= (int64_t)div_up((int)n_batch * MB * NB, nth) * BLOCK_M;
+
+    GGML_DISPATCH_QTYPES(TYPE, [&] {
         ggml_tile_config_scope tiles;
 
-        GGML_DISPATCH_QTYPES(TYPE, [&] {
-            const int KB = K / blck_size;
-            const int TILE_SIZE = get_tile_size<type>();
-            const int row_size_A = KB * sizeof(vec_dot_type);
+        const int KB = K / blck_size;
+        const int TILE_SIZE = get_tile_size<type>();
+        const amx_work_layout<vec_dot_type, blck_size> work(n_batch, M, K);
 
-            for (int i = begin; i < end; ++i) {
-                int batch_idx = i / (MB * NB);
-                int remaining = i % (MB * NB);
-                int mb = remaining / NB;
-                int nb = remaining % NB;
+        const auto compute_block = [&](int batch_idx, int mb, int nb) {
+            const char  * A = (const char *)wdata + (batch_idx * (size_t)M + mb * BLOCK_M) * work.row_size;
+            const float * D = (const float *)((const char *)wdata + work.scale_offset)
+                            + batch_idx * work.scale_stride + (size_t)mb * BLOCK_M * KB;
+            float * C = (float *)((char *)dst->data + ggml_batch_offset(dst, batch_idx, ne2))
+                      + (size_t)mb * BLOCK_M * ldc + nb * BLOCK_N;
+            const int mb_size = std::min(BLOCK_M, M - mb * BLOCK_M);
 
-                int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
-                const char * wdata_batch = (const char *)wdata + batch_idx * M * row_size_A;
+            const void * B = (const char *)src0->data + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE);
 
-                int mb_start = mb * BLOCK_M;
-                int mb_size = std::min(BLOCK_M, M - mb_start);
-                int nb_start = nb * BLOCK_N;
-                int nb_size = BLOCK_N;
-
-                tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(
-                    mb_size, nb_size, KB,
-                    wdata_batch + mb_start * row_size_A,
-                    (const char *)src0->data + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE),
-                    (float *) ((char *) dst->data + dst_offset) + mb_start * N + nb_start, ldc);
+            if constexpr (amx_work_layout<vec_dot_type, blck_size>::has_scales) {
+                // These types add to the result after every 32 elements of K. Do that in a small
+                // block and copy it once: the rows of dst are often a multiple of 1 KB apart, so
+                // that they would evict each other from the L1 cache.
+                alignas(64) float C_buf[BLOCK_M * BLOCK_N];
+                tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(mb_size, BLOCK_N, KB, A, B, D, C_buf, BLOCK_N);
+                for (int m = 0; m < mb_size; ++m) {
+                    memcpy(C + (size_t)m * ldc, C_buf + m * BLOCK_N, BLOCK_N * sizeof(float));
+                }
+            } else {
+                tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(mb_size, BLOCK_N, KB, A, B, D, C, ldc);
             }
-        });
+        };
+
+        if (split_n) {
+            parallel_for_ggml(params, NB, [&](int begin, int end) {
+                for (int i = 0; i < n_batch * MB; ++i) {
+                    for (int nb = begin; nb < end; ++nb) {
+                        compute_block(i / MB, i % MB, nb);
+                    }
+                }
+            });
+        } else {
+            parallel_for_ggml(params, n_batch * MB * NB, [&](int begin, int end) {
+                for (int i = begin; i < end; ++i) {
+                    const int remaining = i % (MB * NB);
+                    compute_block(i / (MB * NB), remaining / NB, remaining % NB);
+                }
+            });
+        }
     });
 }
 
