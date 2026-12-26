@@ -96,6 +96,23 @@ int main() {
                             diff += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
                             norm += (double) a[i] * a[i];
                         }
+                        // Speculative decoding checks several tokens at once and has to get what one at a time gives.
+                        if (matrices == 1 && s.batch2 * s.batch3 == 1 && s.rows > 1) {
+                            size_t other = 0;
+                            for (int64_t r = 0; r < s.rows; r++) {
+                                const std::vector<float> one = mul_mat(cpu, *bufts, w, weights,
+                                    std::vector<float>(x.begin() + r * width, x.begin() + (r + 1) * width), { 1, 1, 1 });
+                                for (size_t i = 0; i < one.size(); i++) {
+                                    other += one[i] != b[r * one.size() + i];
+                                }
+                            }
+                            const bool x86_repack = strcmp(ggml_backend_buft_name(*bufts), "CPU_REPACK") == 0 && ggml_cpu_has_avx2();
+                            if (x86_repack && other) {
+                                failed++;
+                                printf("%s: %s, %d threads: %d of %d values differ from one row at a time\n",
+                                       ggml_backend_buft_name(*bufts), ggml_type_name(type), n_threads, (int) other, (int) b.size());
+                            }
+                        }
                         const double err = std::sqrt(diff / norm);
                         run++;
                         if (!(err < 0.02)) { // the kernels round activations differently

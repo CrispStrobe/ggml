@@ -615,8 +615,14 @@ static void gemm_q8_0_4x8x2(int nb, float * GGML_RESTRICT s, size_t bs, LOAD loa
         for (int y = 0; y < ny; y++) {
             const block_q8_0x4 * ay = a + y * nb + start;
             float * out = s + y * 4 * bs;
-            __m512 acc01 = _mm512_setzero_ps(); // rows 0 and 1, 8 columns each
+            // Rows 0 and 1, 2 and 3, 8 columns each. A step goes on from the sums of the one before, so that a row
+            // rounds the same in a block of four as on its own in gemv_q8_0_4x8x2().
+            __m512 acc01 = _mm512_setzero_ps();
             __m512 acc23 = _mm512_setzero_ps();
+            if (start) {
+                acc01 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(out)), _mm256_loadu_ps(out + bs), 1);
+                acc23 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(out + 2 * bs)), _mm256_loadu_ps(out + 3 * bs), 1);
+            }
             // In a loop of its own: next to its use, GCC turns the broadcasts from memory into shuffles.
             alignas(64) uint8_t shifted[GGML_Q8_0_4X8_STEP][128];
             for (int l = 0; l < len; l++) {
@@ -637,7 +643,7 @@ static void gemm_q8_0_4x8x2(int nb, float * GGML_RESTRICT s, size_t bs, LOAD loa
             const __m256 rows[4] = { _mm512_castps512_ps256(acc01), _mm512_extractf32x8_ps(acc01, 1),
                                      _mm512_castps512_ps256(acc23), _mm512_extractf32x8_ps(acc23, 1) };
             for (int m = 0; m < 4; m++) {
-                _mm256_storeu_ps(out + m * bs, start ? _mm256_add_ps(_mm256_loadu_ps(out + m * bs), rows[m]) : rows[m]);
+                _mm256_storeu_ps(out + m * bs, rows[m]);
             }
         }
     }
@@ -687,6 +693,11 @@ static void gemm_q8_0_4x8x1(int nb, float * GGML_RESTRICT s, size_t bs, LOAD loa
             const block_q8_0x4 * ay = a + y * nb + start;
             float * out = s + y * 4 * bs;
             __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() }; // two rows each
+            if (start) { // go on, as in gemm_q8_0_4x8x2()
+                for (int m = 0; m < 2; m++) {
+                    acc[m] = _mm256_set_m128(_mm_loadu_ps(out + (2 * m + 1) * bs), _mm_loadu_ps(out + 2 * m * bs));
+                }
+            }
 #if defined(GGML_DPBUSD_256)
             // in a loop of its own, as in gemm_q8_0_4x8x2()
             alignas(32) int8_t shifted[GGML_Q8_0_4X8_STEP][128];
@@ -739,7 +750,7 @@ static void gemm_q8_0_4x8x1(int nb, float * GGML_RESTRICT s, size_t bs, LOAD loa
             }
             for (int m = 0; m < 4; m++) {
                 const __m128 row = m % 2 ? _mm256_extractf128_ps(acc[m / 2], 1) : _mm256_castps256_ps128(acc[m / 2]);
-                _mm_storeu_ps(out + m * bs, start ? _mm_add_ps(_mm_loadu_ps(out + m * bs), row) : row);
+                _mm_storeu_ps(out + m * bs, row);
             }
         }
     }
@@ -1895,8 +1906,7 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     // Lookup table to convert signed nibbles to signed bytes
     __m256i signextendlut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
     signextendlut = _mm256_permute2f128_si256(signextendlut, signextendlut, 0);
-    // Shuffle masks to rearrange delta and scale values to multiply with appropriate scales
-    __m128i deltamask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
+    // Shuffle mask to rearrange scale values to multiply with appropriate scales
     __m128i scalemask = _mm_set_epi8(7, 7, 3, 3, 6, 6, 2, 2, 5, 5, 1, 1, 4, 4, 0, 0);
     // Permute mask used for easier vector processing at later stages
     __m256i finalpermutemask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
@@ -1923,7 +1933,6 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
             // Master FP accumulators
             __m256 acc_row = _mm256_setzero_ps();
-            __m256 acc_min_rows = _mm256_setzero_ps();
 
             for (int64_t b = 0; b < nb; b++) {
 
@@ -1931,8 +1940,7 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                 const __m256 row_scale_f32 = _mm256_set1_ps((a_ptr[b].d));
 
                 // Load the scale values for the 8 blocks interleaved in block_q4_Kx8
-                // col_scale_f32 rearranged so as to multiply with appropriate quants
-                const __m256 col_scale_f32 = GGML_F32Cx8_REARRANGE_LOAD(b_ptr[b].d, deltamask);
+                const __m256 col_scale_f32 = GGML_F32Cx8_LOAD(b_ptr[b].d);
                 const __m256 col_dmin_f32 = GGML_F32Cx8_LOAD(b_ptr[b].dmin);
 
                 __m256i iacc_b = _mm256_setzero_si256();
@@ -2072,15 +2080,17 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc_min_b = _mm256_add_epi32(iacc_min_b, iacc_min_sb);
                 }
 
+                // Bring the sums into the order of the columns, which the mins have already
+                iacc_b = _mm256_permutevar8x32_epi32(iacc_b, finalpermutemask);
+
                 // Multiply-Add with scale values for the complete super block
                 acc_row = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_b), _mm256_mul_ps(col_scale_f32, row_scale_f32), acc_row);
-                acc_min_rows = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_min_b), _mm256_mul_ps(col_dmin_f32, row_scale_f32), acc_min_rows);
+                // into the same sum, as gemm_q4_K_8x8() does: a row rounds the same on its own as in a block of four
+                acc_row = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(iacc_min_b), _mm256_mul_ps(col_dmin_f32, row_scale_f32), acc_row);
 
             }
 
-            // Accumulated output values permuted so as to be stored in appropriate order post accumulation
-            acc_row = _mm256_permutevar8x32_ps(acc_row, finalpermutemask);
-            _mm256_storeu_ps(s + (y * nr + x * 8), _mm256_sub_ps(acc_row, acc_min_rows));
+            _mm256_storeu_ps(s + (y * nr + x * 8), acc_row);
         }
     }
 

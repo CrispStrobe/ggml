@@ -2,8 +2,9 @@
 
 // Builds for a baseline of AVX2 compile repack.cpp a second and third time, for CPUs with VNNI
 // (repack-avx512vnni.cpp, repack-avxvnni.cpp), and the baseline functions pass the call on to the
-// version the CPU can run. GGML_REPACK_X86_VARIANTS says that these files are part of the build,
-// GGML_REPACK_X86_VARIANT names the one being compiled.
+// version the CPU can run. llamafile/sgemm.cpp and tiled/ are built and called the same way.
+// GGML_REPACK_X86_VARIANTS says that these files are part of the build, GGML_REPACK_X86_VARIANT
+// names the one being compiled.
 
 #if defined(GGML_REPACK_X86_VARIANT)
 
@@ -27,6 +28,22 @@
 #define ggml_gemv_q8_0_4x8_q8_0 GGML_REPACK_X86_NAME(ggml_gemv_q8_0_4x8_q8_0)
 #define ggml_gemm_q8_0_4x8_q8_0 GGML_REPACK_X86_NAME(ggml_gemm_q8_0_4x8_q8_0)
 
+#define llamafile_sgemm GGML_REPACK_X86_NAME(llamafile_sgemm)
+
+// tiled/: public functions, then everything else that the linker would share between the copies
+#define ggml_tiled_wdata_size GGML_REPACK_X86_NAME(ggml_tiled_wdata_size)
+#define ggml_compute_forward_mul_mat_tiled GGML_REPACK_X86_NAME(ggml_compute_forward_mul_mat_tiled)
+#define ggml_compute_forward_mul_mat_id_tiled GGML_REPACK_X86_NAME(ggml_compute_forward_mul_mat_id_tiled)
+#define tiled_unpk_nib4 GGML_REPACK_X86_NAME(tiled_unpk_nib4)
+#define tiled_unpk_2bit GGML_REPACK_X86_NAME(tiled_unpk_2bit)
+#define tiled_unpk_or GGML_REPACK_X86_NAME(tiled_unpk_or)
+#define tiled_unpk_sign32 GGML_REPACK_X86_NAME(tiled_unpk_sign32)
+#define tiled_unpk_tern8 GGML_REPACK_X86_NAME(tiled_unpk_tern8)
+#define tiled_lut8 GGML_REPACK_X86_NAME(tiled_lut8)
+#define tiled_run_microtile GGML_REPACK_X86_NAME(tiled_run_microtile)
+#define tiled_repack_src0 GGML_REPACK_X86_NAME(tiled_repack_src0)
+#define tiled_repack_src1 GGML_REPACK_X86_NAME(tiled_repack_src1)
+
 #define GGML_REPACK_X86_DISPATCH(name, ...)
 
 #elif defined(GGML_REPACK_X86_VARIANTS)
@@ -36,8 +53,6 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-#else
-#include <cpuid.h>
 #endif
 
 // 2: AVX-512 with VNNI, 1: AVX-VNNI, 0: neither, or the OS does not save the registers.
@@ -48,7 +63,8 @@ static int ggml_repack_x86_detect() {
 #if defined(_MSC_VER)
         __cpuidex((int *) r, (int) leaf, (int) sub);
 #else
-        __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+        // not <cpuid.h>: its macros break the <intrin.h> of MinGW
+        __asm__ __volatile__("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "0"(leaf), "2"(sub));
 #endif
     };
     cpuid(0, 0);
@@ -93,6 +109,12 @@ static inline int ggml_repack_x86_level() {
 }
 
 extern "C" {
+bool ggml_compute_forward_mul_mat_tiled_avx512vnni(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+bool ggml_compute_forward_mul_mat_tiled_avxvnni(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+bool ggml_compute_forward_mul_mat_id_tiled_avx512vnni(const struct ggml_compute_params * params, struct ggml_tensor * dst, int64_t cur_a, int64_t cne1, const int32_t * expert_rows, char * scratch);
+bool ggml_compute_forward_mul_mat_id_tiled_avxvnni(const struct ggml_compute_params * params, struct ggml_tensor * dst, int64_t cur_a, int64_t cne1, const int32_t * expert_rows, char * scratch);
+bool llamafile_sgemm_avx512vnni(const struct ggml_compute_params * params, int64_t m, int64_t n, int64_t k, const void * A, int64_t lda, const void * B, int64_t ldb, void * C, int64_t ldc, int Atype, int Btype, int Ctype);
+bool llamafile_sgemm_avxvnni(const struct ggml_compute_params * params, int64_t m, int64_t n, int64_t k, const void * A, int64_t lda, const void * B, int64_t ldb, void * C, int64_t ldc, int Atype, int Btype, int Ctype);
 void ggml_quantize_mat_q8_0_4x8_avx512vnni(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void ggml_quantize_mat_q8_K_4x8_avx512vnni(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void ggml_gemv_q4_0_8x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);

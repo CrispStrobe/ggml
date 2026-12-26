@@ -445,6 +445,27 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                     PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVXVNNI_FLAGS}")
                 set_source_files_properties(ggml-cpu/arch/x86/repack.cpp
                     PROPERTIES COMPILE_DEFINITIONS GGML_REPACK_X86_VARIANTS)
+                list(APPEND GGML_CPU_SOURCES
+                    ggml-cpu/tiled/tiled-avx512vnni.cpp
+                    ggml-cpu/tiled/tiled-avxvnni.cpp)
+                set_source_files_properties(ggml-cpu/tiled/tiled-avx512vnni.cpp
+                    PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVX512VNNI_FLAGS}")
+                set_source_files_properties(ggml-cpu/tiled/tiled-avxvnni.cpp
+                    PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVXVNNI_FLAGS}")
+                set_source_files_properties(ggml-cpu/tiled/tiled.cpp
+                    PROPERTIES COMPILE_DEFINITIONS GGML_REPACK_X86_VARIANTS)
+                if (GGML_LLAMAFILE)
+                    list(APPEND GGML_CPU_SOURCES
+                        ggml-cpu/llamafile/sgemm-avx512vnni.cpp
+                        ggml-cpu/llamafile/sgemm-avxvnni.cpp
+                        )
+                    set_source_files_properties(ggml-cpu/llamafile/sgemm-avx512vnni.cpp
+                        PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVX512VNNI_FLAGS}")
+                    set_source_files_properties(ggml-cpu/llamafile/sgemm-avxvnni.cpp
+                        PROPERTIES COMPILE_OPTIONS "${GGML_REPACK_AVXVNNI_FLAGS}")
+                    set_source_files_properties(ggml-cpu/llamafile/sgemm.cpp
+                        PROPERTIES COMPILE_DEFINITIONS GGML_REPACK_X86_VARIANTS)
+                endif()
             endif()
         endif()
 
