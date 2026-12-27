@@ -226,7 +226,7 @@
 1	src/ggml-cpu/vec.h	CrispASR patch (WASM exp)
 3	src/ggml-cpu/vec.cpp	CrispASR patch (WASM exp)
 
-# --- x86: read weights ahead in products with one column -----------------------
+# --- x86: read weights ahead in products with few columns ----------------------
 # Upstream leaves it to the CPU, which waits for memory. Same bits. tests/test-cpu-one-column.cpp in CrispASR.
 1	src/ggml-cpu/ggml-cpu.c	size_t ggml_cpu_weights_ahead(
 1	src/ggml-cpu/ggml-cpu.c	ggml_cpu_prefetch(src0_row

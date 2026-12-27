@@ -4641,7 +4641,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                                                              nrows - (nrows % 4), ncols);
         }
         for (int iter = nrows - (nrows % 4); iter < nrows; iter++) {
-            const size_t  ahead = ggml_cpu_weights_ahead(src0, ne11);
+            const size_t  ahead = iter == 0 ? ggml_cpu_weights_ahead(src0, ne11) : 0;
             // one group of NB_COLS interleaved rows at a time, to read ahead in between
             const int64_t step  = ahead && ncols % NB_COLS == 0 ? NB_COLS : ncols;
             for (int64_t i0 = src0_start; i0 < src0_end; i0 += step) {

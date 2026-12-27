@@ -531,10 +531,10 @@ static __m256 __lasx_xvreplfr2vr_s(const float val) {
 }
 #endif
 
-// Products with a single column read each weight once, mostly from main memory. Few numbers per
-// byte are formed there, and the prefetcher of the CPU does not keep up on (at least some) x86
-// server CPUs: read the weights this many bytes ahead. 0: matrix too small, or switched off with
-// GGML_CPU_PREFETCH=0. ARM has not been measured.
+// Products with one or a few columns read each weight once, mostly from main memory. Few numbers
+// per byte are formed there, and the prefetcher of the CPU does not keep up on (at least some) x86
+// server CPUs: read the weights this many bytes ahead. 0: matrix too small, too many columns, or
+// switched off with GGML_CPU_PREFETCH=0. ARM has not been measured.
 size_t ggml_cpu_weights_ahead(const struct ggml_tensor * weights, int64_t n_cols);
 
 static inline void ggml_cpu_prefetch(const char * p, size_t n) {
