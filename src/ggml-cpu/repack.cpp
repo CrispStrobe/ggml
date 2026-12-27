@@ -4641,9 +4641,18 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                                                              nrows - (nrows % 4), ncols);
         }
         for (int iter = nrows - (nrows % 4); iter < nrows; iter++) {
-            gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr + (iter * nb1)) + src0_start,
-                                                             ne01, src0_ptr + src0_start * nb01,
-                                                             src1_ptr + (src1_col_stride * iter), 1 /* nrows */, ncols);
+            const size_t  ahead = iter == 0 ? ggml_cpu_weights_ahead(src0, ne11) : 0;
+            // one group of NB_COLS interleaved rows at a time, to read ahead in between
+            const int64_t step  = ahead && ncols % NB_COLS == 0 ? NB_COLS : ncols;
+            for (int64_t i0 = src0_start; i0 < src0_end; i0 += step) {
+                const char * weights = src0_ptr + i0 * nb01;
+                if (ahead) {
+                    ggml_cpu_prefetch(weights + ahead, step * nb01);
+                }
+                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr + (iter * nb1)) + i0,
+                                                                 ne01, weights,
+                                                                 src1_ptr + (src1_col_stride * iter), 1 /* nrows */, step);
+            }
         }
     }
 

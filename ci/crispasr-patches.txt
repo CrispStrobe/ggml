@@ -226,6 +226,12 @@
 1	src/ggml-cpu/vec.h	CrispASR patch (WASM exp)
 3	src/ggml-cpu/vec.cpp	CrispASR patch (WASM exp)
 
+# --- x86: read weights ahead in products with few columns ----------------------
+# Upstream leaves it to the CPU, which waits for memory. Same bits. tests/test-cpu-one-column.cpp in CrispASR.
+1	src/ggml-cpu/ggml-cpu.c	size_t ggml_cpu_weights_ahead(
+1	src/ggml-cpu/ggml-cpu.c	ggml_cpu_prefetch(src0_row
+1	src/ggml-cpu/repack.cpp	ggml_cpu_prefetch(weights + ahead
+
 # --- WebAssembly: sin and cos -------------------------------------------------
 # The compiler does not vectorize the loop of "vectorized sin/cos" there. Same bits; tests/test-sin-cos.cpp.
 2	src/ggml-cpu/unary-ops.cpp	CrispASR patch (WASM sin/cos)
