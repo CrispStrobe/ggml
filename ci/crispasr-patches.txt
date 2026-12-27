@@ -231,3 +231,7 @@
 1	src/ggml-cpu/ggml-cpu.c	size_t ggml_cpu_weights_ahead(
 1	src/ggml-cpu/ggml-cpu.c	ggml_cpu_prefetch(src0_row
 1	src/ggml-cpu/repack.cpp	ggml_cpu_prefetch(weights + ahead
+
+# --- WebAssembly: sin and cos -------------------------------------------------
+# The compiler does not vectorize the loop of "vectorized sin/cos" there. Same bits; tests/test-sin-cos.cpp.
+2	src/ggml-cpu/unary-ops.cpp	CrispASR patch (WASM sin/cos)

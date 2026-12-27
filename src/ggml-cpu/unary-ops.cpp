@@ -141,10 +141,60 @@ static inline void vec_sincos_block(float * GGML_RESTRICT y, const float * GGML_
     }
 }
 
+#if defined(__wasm_simd128__) // CrispASR patch (WASM sin/cos)
+// The same formula with the same bits for the lower two of four values: Emscripten does not vectorize the loop.
+template <bool is_cos>
+static inline v128_t vec_sincos_wasm(v128_t x) {
+    const auto c = [](double v) { return wasm_f64x2_splat(v); };
+    const auto horner = [&](v128_t p, v128_t t, double k) { return wasm_f64x2_add(wasm_f64x2_mul(p, t), c(k)); };
+    const v128_t v = wasm_f64x2_promote_low_f32x4(x);
+    v128_t       q = wasm_f64x2_mul(v, c(0.31830988618379067154));
+    if (is_cos) {
+        q = wasm_f64x2_sub(q, c(0.5));
+    }
+    const v128_t half = wasm_v128_bitselect(c(-0.5), c(0.5), wasm_f64x2_lt(q, c(0.0)));  // 0.5 for q = -0, too
+    const v128_t k    = wasm_f64x2_trunc(wasm_f64x2_add(q, half));
+    const v128_t m    = is_cos ? wasm_f64x2_add(k, c(0.5)) : k;
+    const v128_t r    = wasm_f64x2_sub(wasm_f64x2_sub(v, wasm_f64x2_mul(m, c(3.1415926535846666))),
+                                       wasm_f64x2_mul(m, c(5.126688303189038e-12)));
+    const v128_t t    = wasm_f64x2_mul(r, r);
+    v128_t p = c(-7.6471637318198164759e-13);
+    p = horner(p, t, 1.6059043836821614599e-10);
+    p = horner(p, t, -2.5052108385441718775e-08);
+    p = horner(p, t, 2.7557319223985890653e-06);
+    p = horner(p, t, -1.9841269841269841270e-04);
+    p = horner(p, t, 8.3333333333333333333e-03);
+    p = horner(p, t, -1.6666666666666666667e-01);
+    // the lowest bit of k, taken from k + 1.5 * 2^52, becomes the sign
+    const v128_t odd  = wasm_i64x2_shl(wasm_f64x2_add(k, c(6755399441055744.0)), 63);
+    const v128_t flip = is_cos ? wasm_v128_xor(odd, c(-0.0)) : odd;
+    const v128_t y    = wasm_f64x2_add(r, wasm_f64x2_mul(wasm_f64x2_mul(r, t), p));
+    return wasm_f32x4_demote_f64x2_zero(wasm_v128_xor(y, flip));
+}
+#endif
+
 template <bool is_cos>
 static void vec_sincos_f32(int64_t n, float * y, const float * x) {
     constexpr int B = VEC_SINCOS_BLOCK;
     for (int64_t i = 0; i < n; i += B) {
+#if defined(__wasm_simd128__) // CrispASR patch (WASM sin/cos)
+        if (i + B <= n) {
+            v128_t in_range = wasm_i32x4_splat(-1);
+            for (int j = 0; j < B; j += 4) {
+                const v128_t size = wasm_f32x4_abs(wasm_v128_load(x + i + j));
+                in_range = wasm_v128_and(in_range, wasm_f32x4_le(size, wasm_f32x4_splat(VEC_SINCOS_MAX)));
+            }
+            if (wasm_i32x4_all_true(in_range)) {
+                for (int j = 0; j < B; j += 4) {
+                    const v128_t v    = wasm_v128_load(x + i + j);
+                    const v128_t low  = vec_sincos_wasm<is_cos>(v);
+                    const v128_t high = vec_sincos_wasm<is_cos>(wasm_i64x2_shuffle(v, v, 1, 1));
+                    wasm_v128_store(y + i + j, wasm_i64x2_shuffle(low, high, 0, 2));
+                }
+                continue;
+            }
+        }
+#endif
         float in[B] = {}, out[B];
         const int m = (int) (n - i < B ? n - i : B);
         for (int j = 0; j < m; j++) {
