@@ -1233,6 +1233,18 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+static bool ggml_cpu_prefetch_on = true;
+
+size_t ggml_cpu_weights_ahead(const struct ggml_tensor * weights, int64_t n_cols) {
+#if defined(__SSE__) || defined(_M_X64)
+    return ggml_cpu_prefetch_on && n_cols == 1 && ggml_nbytes(weights) >= 128*1024 ? 2048 : 0;
+#else
+    GGML_UNUSED(weights);
+    GGML_UNUSED(n_cols);
+    return 0;
+#endif
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1280,6 +1292,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
+    const size_t ahead = ggml_cpu_weights_ahead(src0, ne11);
+
     const int64_t nr0_split = (ir0_end - ir0_start) / num_rows_per_vec_dot; // rows per stream
     const int64_t ir0_end_split = ir0_start + nr0_split;
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
@@ -1316,6 +1330,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //}
 
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
+                    if (ahead) {
+                        ggml_cpu_prefetch(src0_row + ir0 * nb01 + ahead, nb01);
+                    }
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
@@ -4153,6 +4170,11 @@ void ggml_cpu_init(void) {
 #if defined(__riscv)
         ggml_init_riscv_arch_features();
 #endif
+
+        {
+            const char * env = getenv("GGML_CPU_PREFETCH");
+            ggml_cpu_prefetch_on = env == NULL || atoi(env) != 0;
+        }
 
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
