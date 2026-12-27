@@ -512,6 +512,10 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     for (; i + 3 < n; i += 4) {
         vst1q_f32(y + i, ggml_v_silu(vld1q_f32(x + i)));
     }
+#elif defined(__wasm_simd128__) // CrispASR patch (WASM exp)
+    for (; i + 3 < n; i += 4) {
+        wasm_v128_store(y + i, ggml_v_silu(wasm_v128_load(x + i)));
+    }
 #elif defined(__VXE__) || defined(__VXE2__)
     for (; i + 3 < n; i += 4) {
         vec_xst(ggml_v_silu(vec_xl(0, x + i)), 0, y + i);
@@ -552,6 +556,10 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
 #elif defined(__ARM_NEON) && defined(__aarch64__)
     for (; i + 3 < n; i += 4) {
         vst1q_f32(y + i, vmulq_f32(ggml_v_silu(vld1q_f32(x + i)), vld1q_f32(g + i)));
+    }
+#elif defined(__wasm_simd128__) // CrispASR patch (WASM exp)
+    for (; i + 3 < n; i += 4) {
+        wasm_v128_store(y + i, wasm_f32x4_mul(ggml_v_silu(wasm_v128_load(x + i)), wasm_v128_load(g + i)));
     }
 #elif defined(__VXE__) || defined(__VXE2__)
     for (; i + 3 < n; i += 4) {
@@ -833,6 +841,13 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
                                                 vdupq_n_f32(max)));
         vst1q_f32(y + i, val);
         sum += (ggml_float)vaddvq_f32(val);
+    }
+#elif defined(__wasm_simd128__) // CrispASR patch (WASM exp)
+    for (; i + 3 < n; i += 4) {
+        const v128_t val = ggml_v_expf(wasm_f32x4_sub(wasm_v128_load(x + i), wasm_f32x4_splat(max)));
+        wasm_v128_store(y + i, val);
+        sum += (ggml_float)(wasm_f32x4_extract_lane(val, 0) + wasm_f32x4_extract_lane(val, 1) +
+                            wasm_f32x4_extract_lane(val, 2) + wasm_f32x4_extract_lane(val, 3));
     }
 #elif defined(__VXE__) || defined(__VXE2__)
     for (; i + 3 < n; i += 4) {

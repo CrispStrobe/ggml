@@ -219,3 +219,9 @@
 1	src/ggml-cpu/simd-mappings.h	CrispASR patch (WASM F16 load)
 1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (WASM F16 load)
 1	src/ggml-cpu/vec.cpp	CrispASR patch (WASM F16 load)
+
+# --- WebAssembly: 4, 5 and 8-bit weights, softmax and SiLU --------------------
+# Upstream computes one value at a time. tests/test-mul-mat-f32.cpp, tests/test-softmax-silu.cpp.
+2	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (WASM quantized products)
+1	src/ggml-cpu/vec.h	CrispASR patch (WASM exp)
+3	src/ggml-cpu/vec.cpp	CrispASR patch (WASM exp)

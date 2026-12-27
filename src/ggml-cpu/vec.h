@@ -1517,6 +1517,43 @@ inline static __m128 ggml_v_gelu_erf(__m128 x) {
     return NMADD128(h, erfc, _mm_max_ps(x, _mm_setzero_ps()));
 }
 
+#elif defined(__wasm_simd128__) // CrispASR patch (WASM exp)
+
+// The same routine as for SSE2 above, without fused multiply-adds.
+inline static v128_t ggml_v_expf(v128_t x) {
+#define MADD(x, y, z)  wasm_f32x4_add(wasm_f32x4_mul(x, y), z)
+#define NMADD(x, y, z) wasm_f32x4_sub(z, wasm_f32x4_mul(x, y))
+#define SET(x)         wasm_f32x4_splat(x)
+    const v128_t r = SET(0x1.8p23f);
+    const v128_t z = MADD(x, SET(0x1.715476p+0f), r);
+    const v128_t n = wasm_f32x4_sub(z, r);
+    const v128_t b = NMADD(n, SET(0x1.7f7d1cp-20f), NMADD(n, SET(0x1.62e4p-1f), x));
+    const v128_t e = wasm_i32x4_shl(z, 23);
+    const v128_t k = wasm_i32x4_add(e, SET(1.0f));
+    const v128_t c = wasm_f32x4_gt(wasm_f32x4_abs(n), SET(126));
+    const v128_t u = wasm_f32x4_mul(b, b);
+    const v128_t j = MADD(MADD(MADD(SET(0x1.0e4020p-7f), b, SET(0x1.573e2ep-5f)), u,
+                               MADD(SET(0x1.555e66p-3f), b, SET(0x1.fffdb6p-2f))),
+                          u, wasm_f32x4_mul(SET(0x1.ffffecp-1f), b));
+    if (!wasm_v128_any_true(c)) {
+        return MADD(j, k, k);
+    }
+    const v128_t g  = wasm_v128_and(wasm_f32x4_le(n, SET(0.0f)), wasm_u32x4_splat(0x82000000u));
+    const v128_t s1 = wasm_i32x4_add(g, wasm_i32x4_splat(0x7f000000));
+    const v128_t s2 = wasm_i32x4_sub(e, g);
+    const v128_t d  = wasm_f32x4_gt(wasm_f32x4_abs(n), SET(192));
+    return wasm_v128_bitselect(wasm_f32x4_mul(s1, s1),
+                               wasm_v128_bitselect(wasm_f32x4_mul(MADD(s2, j, s2), s1), MADD(k, j, k), c), d);
+#undef MADD
+#undef NMADD
+#undef SET
+}
+
+// computes silu x/(1+exp(-x)) in single precision vector
+inline static v128_t ggml_v_silu(v128_t x) {
+    return wasm_f32x4_div(x, wasm_f32x4_add(wasm_f32x4_splat(1.0f), ggml_v_expf(wasm_f32x4_neg(x))));
+}
+
 #elif defined(__VXE__) || defined(__VXE2__)
 
 // adapted from arm limited optimized routine
