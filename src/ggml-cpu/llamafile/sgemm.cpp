@@ -2015,6 +2015,9 @@ class tinyBLAS_Q0_PANEL {
   public:
     static constexpr int64_t ROWS     = GGML_Q0_PANEL;
     static constexpr int64_t MIN_COLS = 8;
+    // Fewer do not keep several threads busy. Not a matter of params->nth: tinyBLAS_Q0_AVX rounds differently, and the
+    // number of threads, which can change while a graph runs, must not change a result.
+    static constexpr int64_t MIN_ROWS = 64;
 
     tinyBLAS_Q0_PANEL(const ggml_compute_params * params, int64_t k,
                       const TA * A, int64_t lda,
@@ -2025,7 +2028,7 @@ class tinyBLAS_Q0_PANEL {
 
     bool matmul(int64_t m, int64_t n) {
         const int64_t panels = (m + ROWS - 1) / ROWS;
-        if (n < MIN_COLS || panels < 2 * params->nth) {
+        if (n < MIN_COLS || m < MIN_ROWS) {
             return false;
         }
 
