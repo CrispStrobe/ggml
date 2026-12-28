@@ -197,10 +197,8 @@ static int sched_yield (void) {
 #include <sys/syscall.h>
 #if defined(SYS_futex)
 #define GGML_BARRIER_FUTEX // see ggml_barrier()
-#if defined(GGML_USE_OPENMP)
 #define GGML_CPU_TEAM // see ggml_team_compute()
 #include <fcntl.h>
-#endif
 #endif
 #endif
 #if defined(__FreeBSD__)
@@ -2895,7 +2893,7 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_cond_broadcast(&threadpool->cond);
     ggml_mutex_unlock(&threadpool->mutex);
 
-    for (int j = 1; j < n_threads; j++) {
+    for (int j = 1; j < n_threads && !threadpool->team; j++) {
         int32_t rc = ggml_thread_join(workers[j].thrd, NULL);
         GGML_ASSERT(rc == GGML_EXIT_SUCCESS || rc == GGML_EXIT_ABORTED);
         UNUSED(rc);
@@ -3585,10 +3583,12 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
 #endif // GGML_USE_OPENMP
 
+// team: its threads compute, otherwise NULL
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
-                struct ggml_cplan * cplan) {
+                struct ggml_cplan * cplan,
+                 struct ggml_team * team) {
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
@@ -3607,7 +3607,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
-        threadpool->team             = NULL;
+        threadpool->team             = team;
         threadpool->n_team           = 0;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
@@ -3640,7 +3640,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 
     int32_t cpumask_iter = 0;
 
-    for (int j = 1; j < tpp->n_threads; j++) {
+    for (int j = 1; j < tpp->n_threads && !team; j++) {
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
 
         int32_t rc = ggml_thread_create(&workers[j].thrd, NULL, ggml_graph_compute_secondary_thread, &workers[j]);
@@ -3662,7 +3662,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp) {
-    return ggml_threadpool_new_impl(tpp, NULL, NULL);
+    return ggml_threadpool_new_impl(tpp, NULL, NULL, NULL);
 }
 
 #if defined(GGML_CPU_TEAM)
@@ -3670,26 +3670,30 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 //
 // On a computer where other programs run too, OpenMP's threads cost a model a multiple of its time: between two graphs
 // they spin for milliseconds, which uses up their share of a core that another program wants as well, and then the
-// graph waits for them at every node. So on Linux ggml keeps threads of its own here, one team for each thread that
-// computes graphs. They wait actively for some microseconds, then sleep. And while one of them has to wait for a core,
-// the team computes with fewer: Linux counts that time for each thread. The number never falls below half of what the
-// caller asked for, and from time to time the team tries one more. Fewer: also within a graph, at a barrier.
+// graph waits for them at every node. Without OpenMP, ggml starts new threads for every graph. So on Linux ggml keeps
+// threads of its own here, one team for each thread that computes graphs. They wait actively for some microseconds,
+// then sleep. And while one of them has to wait for a core, the team computes with fewer: Linux counts that time for
+// each thread. The number never falls below half of what the caller asked for, and from time to time the team tries
+// one more. Fewer: also within a graph, at a barrier.
 //
-// GGML_CPU_TEAM=0 leaves the threads to OpenMP, GGML_CPU_TEAM_ADAPT=0 always uses the number that was asked for. If the
+// GGML_CPU_TEAM=0 uses OpenMP's threads, or new ones, GGML_CPU_TEAM_ADAPT=0 always the number that was asked for. If the
 // environment places or limits OpenMP's threads or says how they wait, they are used as before. Read in ggml_cpu_init().
 static bool ggml_team_enabled = true;
 static bool ggml_team_adapts  = true;
 
 static void ggml_team_read_env(void) {
     static const char * const openmp[] = {
+#if defined(GGML_USE_OPENMP)
         "OMP_PROC_BIND", "OMP_PLACES", "OMP_WAIT_POLICY", "OMP_THREAD_LIMIT",
         "GOMP_CPU_AFFINITY", "GOMP_SPINCOUNT", "KMP_AFFINITY", // not KMP_BLOCKTIME, which ggml_cpu_init() sets
+#endif
+        NULL,
     };
     const char * env = getenv("GGML_CPU_TEAM");
     if (env != NULL && env[0] != '\0') {
         ggml_team_enabled = atoi(env) != 0;
     } else {
-        for (size_t i = 0; i < sizeof(openmp)/sizeof(openmp[0]); i++) {
+        for (size_t i = 0; openmp[i] != NULL; i++) {
             const char * value = getenv(openmp[i]);
             ggml_team_enabled = ggml_team_enabled && (value == NULL || value[0] == '\0');
         }
@@ -3994,7 +3998,6 @@ static void ggml_team_compute(struct ggml_team * team, struct ggml_threadpool * 
     n_asked = MIN(n_asked, team->n_members);
     const int n = ggml_team_size(team, n_asked);
 
-    tp->team      = team;
     team->tp      = tp;
     team->n_asked = n_asked;
     atomic_store_explicit(&tp->n_graph, n, memory_order_relaxed);
@@ -4042,12 +4045,24 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     bool disposable_threadpool = false;
 
+    // a graph inside of an operation of another one gets one thread, as OpenMP does it
+    if (ggml_in_graph()) {
+        n_threads = 1;
+    }
+
+    struct ggml_team * team = NULL;
+#if defined(GGML_CPU_TEAM)
+    if (n_threads > 1 && threadpool == NULL && !ggml_is_numa()) {
+        team = ggml_team_get(n_threads);
+    }
+#endif
+
     if (threadpool == NULL) {
         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
         disposable_threadpool = true;
 
         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
-        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan, team);
     } else {
         // Reset some of the parameters that need resetting
         // No worker threads should be accessing the parameters below at this stage
@@ -4058,24 +4073,13 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
-#ifdef GGML_USE_OPENMP
-    bool done = false;
-    // a graph inside of an operation of another one gets one thread, as OpenMP does it
-    if (ggml_in_graph()) {
-        n_threads = 1;
-    }
+    if (team != NULL) {
 #if defined(GGML_CPU_TEAM)
-    if (n_threads > 1 && disposable_threadpool && !ggml_is_numa()) {
-        struct ggml_team * team = ggml_team_get(n_threads);
-        if (team != NULL) {
-            ggml_team_compute(team, threadpool, n_threads);
-            done = true;
-        }
-    }
+        ggml_team_compute(team, threadpool, n_threads);
 #endif
-    if (done) {
-        // by the team
-    } else if (n_threads > 1) {
+    } else
+#ifdef GGML_USE_OPENMP
+    if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
             // update the number of threads from the actual number of threads that we got from OpenMP
@@ -4097,6 +4101,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         ggml_graph_compute_thread(&threadpool->workers[0]);
     }
 #else
+    {
     if (n_threads > threadpool->n_threads) {
         GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
         n_threads = threadpool->n_threads;
@@ -4107,6 +4112,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
+    }
 #endif
 
     // don't leave affinity set on the main thread

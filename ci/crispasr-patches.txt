@@ -247,7 +247,7 @@
 1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (own threads)
 1	src/ggml-cpu/ggml-cpu.c	ggml_team_compute(team, threadpool, n_threads);
 1	src/ggml-cpu/ggml-cpu.c	ggml_team_size_after(tp->team, state->ith, node_n, params.nth);
-1	src/ggml-cpu/amx/common.h	ggml_cpu_run_on_team(omp_get_max_threads()
+1	src/ggml-cpu/amx/common.h	ggml_cpu_run_on_team(n_threads, [](void * data, int ith, int nth) {
 1	src/ggml-threading.h	GGML_API bool ggml_in_graph(void);
 
 # --- CPU: attention of one query row in chunks of a fixed size ----------------
