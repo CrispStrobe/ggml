@@ -522,7 +522,9 @@ struct ggml_threadpool {
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
     struct ggml_team * team;  // The threads are those of ggml_team_compute()
+#if defined(GGML_CPU_TEAM)
     atomic_llong n_team;      // ... and this many go on, see ggml_team_shrink()
+#endif
 
     enum ggml_status ec;
 };
@@ -3608,7 +3610,6 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
         threadpool->team             = team;
-        threadpool->n_team           = 0;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
