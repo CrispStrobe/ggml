@@ -599,7 +599,32 @@ struct ggml_state {
 static struct ggml_state g_state = {0};
 
 #if defined(GGML_BARRIER_FUTEX)
-#define GGML_BARRIER_SPIN 2000 // 10 to 100 us, depending on the CPU
+// CrispASR patch (spin time) — MUST RE-APPLY after ggml bump.
+// Rounds that a thread waits actively before it sleeps. With the "pause" of x86 2000 rounds take 20 to 100 us. The "yield"
+// of many ARM CPUs does nothing, so there they are over after a few. GGML_CPU_SPIN_US gives a time instead.
+static int ggml_barrier_spin = 2000;
+
+static void ggml_barrier_spin_init(void) {
+    const char * env = getenv("GGML_CPU_SPIN_US");
+    const double spin_us = env == NULL ? 0.0 : atof(env);
+    if (!(spin_us > 0.0)) {
+        return;
+    }
+    // time of a round, the fastest of a few tries: this thread can lose its core in between
+    atomic_int word = 0;
+    double round_ns = 1e9;
+    for (int k = 0; k < 5; k++) {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 1000 && atomic_load_explicit(&word, memory_order_relaxed) == 0; i++) {
+            ggml_thread_cpu_relax();
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        round_ns = MIN(round_ns, ((t1.tv_sec - t0.tv_sec)*1e9 + (t1.tv_nsec - t0.tv_nsec))/1000);
+    }
+    ggml_barrier_spin = (int) MIN(spin_us*1000/MAX(round_ns, 0.1), 1e9);
+    GGML_PRINT_DEBUG("%s: %.1f ns per round, %d rounds\n", __func__, round_ns, ggml_barrier_spin);
+}
 
 // Sleep until n_barrier_passed is no longer old. Can return early.
 static void ggml_barrier_sleep(struct ggml_threadpool * tp, int old) {
@@ -648,7 +673,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #endif
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
 #if defined(GGML_BARRIER_FUTEX)
-        if (n_spin++ >= GGML_BARRIER_SPIN) {
+        if (n_spin++ >= ggml_barrier_spin) {
             ggml_barrier_sleep(tp, n_passed);
             continue;
         }
@@ -3778,7 +3803,7 @@ static void * ggml_team_thread(void * data) {
     for (;;) {
         int todo;
         for (int n_spin = 0; (todo = atomic_load_explicit(&m->todo, memory_order_acquire)) == GGML_TEAM_IDLE; n_spin++) {
-            if (n_spin < GGML_BARRIER_SPIN) {
+            if (n_spin < ggml_barrier_spin) {
                 ggml_thread_cpu_relax();
                 continue;
             }
@@ -3974,7 +3999,7 @@ static void ggml_team_run(struct ggml_team * team, int n, void (*job)(void *, in
 
     int busy;
     for (int n_spin = 0; (busy = atomic_load_explicit(&team->n_busy, memory_order_acquire)) != 0; n_spin++) {
-        if (n_spin < GGML_BARRIER_SPIN) {
+        if (n_spin < ggml_barrier_spin) {
             ggml_thread_cpu_relax();
             continue;
         }
@@ -4639,6 +4664,9 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DENORMALS");
             ggml_cpu_keep_denormals = env != NULL && atoi(env) != 0;
         }
+#if defined(GGML_BARRIER_FUTEX)
+        ggml_barrier_spin_init();
+#endif
 #if defined(GGML_CPU_TEAM)
         ggml_team_read_env();
 #endif
