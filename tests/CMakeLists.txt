@@ -385,6 +385,16 @@ if (NOT GGML_BACKEND_DL)
     set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
 
     #
+    # test-cpu-denormals: numbers below 1.2e-38 in the threads of a graph
+
+    set(TEST_TARGET test-cpu-denormals)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.c)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}> zero)
+    add_test(NAME ${TEST_TARGET}-kept COMMAND $<TARGET_FILE:${TEST_TARGET}> kept)
+    set_property(TEST ${TEST_TARGET}-kept PROPERTY ENVIRONMENT "GGML_CPU_DENORMALS=1")
+
+    #
     # test-cpu-barrier: many small nodes, more threads than cores
 
     set(TEST_TARGET test-cpu-barrier)

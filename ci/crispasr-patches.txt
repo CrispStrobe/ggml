@@ -235,3 +235,8 @@
 # --- WebAssembly: sin and cos -------------------------------------------------
 # The compiler does not vectorize the loop of "vectorized sin/cos" there. Same bits; tests/test-sin-cos.cpp.
 2	src/ggml-cpu/unary-ops.cpp	CrispASR patch (WASM sin/cos)
+
+# --- x86: denormal numbers count as zero while a graph is computed -------------
+# Upstream computes with them, at over a hundred cycles each. tests/test-cpu-denormals.c.
+1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (denormals)
+1	src/ggml-cpu/ggml-cpu.c	ggml_cpu_denormals_restore(fp_mode);
