@@ -3289,6 +3289,32 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// CrispASR patch (denormals): numbers below 1.2e-38, as in the tails of a sharp softmax, cost an x86 CPU over a hundred
+// cycles per operation. While a graph is computed they count as zero there, in each of its threads.
+// GGML_CPU_DENORMALS=1 keeps them. Initialized in ggml_cpu_init().
+static bool ggml_cpu_keep_denormals = false;
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define GGML_CPU_MXCSR_DAZ_FTZ 0x8040u
+
+static unsigned ggml_cpu_denormals_off(bool keep) {
+    const unsigned csr = _mm_getcsr();
+    if (!keep) {
+        _mm_setcsr(csr | GGML_CPU_MXCSR_DAZ_FTZ);
+    }
+    return csr;
+}
+
+// Only the two mode bits: the exception flags of the graph stay visible to the caller, as before.
+static void ggml_cpu_denormals_restore(unsigned csr) {
+    _mm_setcsr((_mm_getcsr() & ~GGML_CPU_MXCSR_DAZ_FTZ) | (csr & GGML_CPU_MXCSR_DAZ_FTZ));
+}
+#else
+static unsigned ggml_cpu_denormals_off(bool keep) { UNUSED(keep); return 0; }
+static void ggml_cpu_denormals_restore(unsigned csr) { UNUSED(csr); }
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3317,6 +3343,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #else
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
+
+    const unsigned fp_mode = ggml_cpu_denormals_off(ggml_cpu_keep_denormals || cplan->use_ref);
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3366,6 +3394,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_barrier(state->threadpool);
         }
     }
+
+    ggml_cpu_denormals_restore(fp_mode); // thread 0 is the caller's
 
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
@@ -4179,6 +4209,10 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+        {
+            const char * env = getenv("GGML_CPU_DENORMALS");
+            ggml_cpu_keep_denormals = env != NULL && atoi(env) != 0;
         }
         {
             const char * env = getenv("GGML_CPU_TINY_OP_MAX");
