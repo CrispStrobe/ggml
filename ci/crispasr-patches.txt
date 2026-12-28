@@ -256,6 +256,6 @@
 1	src/ggml-cpu/ggml-cpu.c	GGML_FA_KV_CHUNKS_MAX);
 
 # --- CPU: how long a thread waits actively ------------------------------------
-# Upstream has no such limit. GGML_CPU_SPIN_US, because "yield" takes no time on many ARM CPUs.
+# Upstream has no such limit. "yield" takes no time on many ARM CPUs, so there it is 10 us, not a number of rounds (GGML_CPU_SPIN_US).
 1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (spin time)
 1	src/ggml-cpu/ggml-cpu.c	        ggml_barrier_spin_init();

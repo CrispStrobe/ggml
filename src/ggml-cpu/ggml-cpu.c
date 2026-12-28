@@ -601,12 +601,17 @@ static struct ggml_state g_state = {0};
 #if defined(GGML_BARRIER_FUTEX)
 // CrispASR patch (spin time) — MUST RE-APPLY after ggml bump.
 // Rounds that a thread waits actively before it sleeps. With the "pause" of x86 2000 rounds take 20 to 100 us. The "yield"
-// of many ARM CPUs does nothing, so there they are over after a few. GGML_CPU_SPIN_US gives a time instead.
+// of many ARM CPUs does nothing (0.3 ns on a Neoverse N2: asleep after 0.6 us), so there it is a time, 10 us.
+// GGML_CPU_SPIN_US gives another one, for x86 as well; 0 means the 2000 rounds.
 static int ggml_barrier_spin = 2000;
 
 static void ggml_barrier_spin_init(void) {
     const char * env = getenv("GGML_CPU_SPIN_US");
+#if defined(__aarch64__)
+    const double spin_us = env == NULL ? 10.0 : atof(env);
+#else
     const double spin_us = env == NULL ? 0.0 : atof(env);
+#endif
     if (!(spin_us > 0.0)) {
         return;
     }
