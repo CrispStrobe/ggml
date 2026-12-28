@@ -162,10 +162,12 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
         case 4:  launch_kernel(std::integral_constant<int, 4 >{}); break;
         case 5:  launch_kernel(std::integral_constant<int, 5 >{}); break;
         case 7:  launch_kernel(std::integral_constant<int, 7 >{}); break;
+        case 8:  launch_kernel(std::integral_constant<int, 8 >{}); break; // X-ASR causal half of 15
         case 9:  launch_kernel(std::integral_constant<int, 9 >{}); break;
         case 15: launch_kernel(std::integral_constant<int, 15>{}); break;
-        case 31: launch_kernel(std::integral_constant<int, 31>{}); break; // Zipformer convolution modules (X-ASR)
-        default: GGML_ABORT("Only support kernel sizes 2, 3, 4, 5, 7, 9, 15, 31 right now.");
+        case 16: launch_kernel(std::integral_constant<int, 16>{}); break; // X-ASR causal half of 31
+        case 31: launch_kernel(std::integral_constant<int, 31>{}); break; // X-ASR (Zipformer) chunk convolution
+        default: GGML_ABORT("Only support kernel sizes 2, 3, 4, 5, 7, 8, 9, 15, 16, 31 right now.");
     }
 }
 

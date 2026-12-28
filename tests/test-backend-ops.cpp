@@ -11974,7 +11974,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // 320 (Haas-ja KDA, 2*128 + 64), 200 and 64: channel counts the 128-thread blocks do not divide
-    for (int64_t d_conv : {2, 3, 4, 7, 9, 31}) { // 31: X-ASR's Zipformer convolution modules (192 channels)
+    for (int64_t d_conv : {2, 3, 4, 7, 8, 9, 16, 31}) { // 8, 16, 31: X-ASR's chunk-causal convolutions
         for (int64_t d_inner: {1024, 1536, 2048, 320, 200, 64, 192}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
