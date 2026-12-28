@@ -9,6 +9,10 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+// One query row (decoding): cells per chunk of the KV cache, and the most chunks per head
+#define GGML_FA_KV_CHUNK 64
+#define GGML_FA_KV_CHUNKS_MAX 64
+
 #ifdef __cplusplus
 
 #include <utility>

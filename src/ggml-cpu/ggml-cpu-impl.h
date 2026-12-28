@@ -554,6 +554,9 @@ void ggml_barrier(struct ggml_threadpool * tp);
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
+// job(data, ith, nth) on up to n_threads threads that ggml keeps (Linux). false: not done, use other threads.
+bool ggml_cpu_run_on_team(int n_threads, void (*job)(void * data, int ith, int nth), void * data);
+
 #ifdef __cplusplus
 }
 #endif

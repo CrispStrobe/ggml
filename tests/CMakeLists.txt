@@ -395,6 +395,17 @@ if (NOT GGML_BACKEND_DL)
     set_property(TEST ${TEST_TARGET}-kept PROPERTY ENVIRONMENT "GGML_CPU_DENORMALS=1")
 
     #
+    # test-cpu-team: ggml's own threads on Linux, and the same graphs on OpenMP's
+
+    set(TEST_TARGET test-cpu-team)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+    set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "GGML_CPU_TEAM=1")
+    add_test(NAME ${TEST_TARGET}-openmp COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+    set_property(TEST ${TEST_TARGET}-openmp PROPERTY ENVIRONMENT "GGML_CPU_TEAM=0")
+
+    #
     # test-cpu-barrier: many small nodes, more threads than cores
 
     set(TEST_TARGET test-cpu-barrier)

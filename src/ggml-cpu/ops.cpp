@@ -9992,6 +9992,23 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+// One more than the last KV cell that the mask lets through for any head; at least 1.
+static int64_t ggml_flash_attn_ext_n_kv_used(const ggml_tensor * mask, int64_t n_kv) {
+    if (!mask) {
+        return n_kv;
+    }
+    int64_t used = 1;
+    for (int64_t h = 0; h < mask->ne[2]; ++h) {
+        const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data + h*mask->nb[2]);
+        int64_t n = n_kv;
+        while (n > used && mp[n - 1] == 0xFC00) { // -INFINITY
+            n--;
+        }
+        used = MAX(used, n);
+    }
+    return used;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -10048,34 +10065,40 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+        // CrispASR patch (attention chunks) — MUST RE-APPLY after ggml bump.
+        // Upstream makes one chunk of the KV cells for each thread, so the result depends on the number of threads,
+        // and with a cache that is mostly empty one thread does nearly all the work. Here the chunks have a size
+        // of their own, end at the last cell that the mask lets through, and go to whichever thread is free.
+        const int64_t n_kv       = ggml_flash_attn_ext_n_kv_used(dst->src[3], nek1);
+        const int64_t chunk_size = MAX((int64_t) GGML_FA_KV_CHUNK, (n_kv + GGML_FA_KV_CHUNKS_MAX - 1) / GGML_FA_KV_CHUNKS_MAX);
+        const int64_t n_chunks   = (n_kv + chunk_size - 1) / chunk_size;
 
         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
-        const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+        const int64_t n_items = neq2 * n_chunks;
+        const int64_t n_take  = MAX((int64_t) 1, n_items / (nth * 8)); // items per grab
 
-        const int64_t partial_stride = nth * partial_size;
-        float *       chunk_partials = partials_base + ith * partial_size;
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
 
-        if (ic_start < nek1) {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
+        ggml_barrier(params->threadpool);
+
+        for (int64_t grab = ith; grab * n_take < n_items; grab = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            for (int64_t i = grab * n_take; i < MIN((grab + 1) * n_take, n_items); ++i) {
+                const int64_t q_head   = i / n_chunks;
+                const int64_t chunk    = i % n_chunks;
+                const int64_t ic_start = chunk * chunk_size;
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
-        } else {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                float * q_partials = chunk_partials + q_head * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
+                    params, dst, q_head, q_head + 1, ic_start, MIN(ic_start + chunk_size, n_kv),
+                    partials_base + chunk * partial_size, n_chunks * partial_size);
             }
         }
 
         ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
+        ggml_flash_attn_ext_reduce_partials(params, dst, n_chunks, chunk_size);
     } else {
 
         // total rows in q

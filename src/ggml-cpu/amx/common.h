@@ -63,6 +63,16 @@ inline void parallel_for(int n, const func_t & f) {
         return;
     }
 #if defined(GGML_USE_OPENMP)
+    // CrispASR patch (own threads): OpenMP's spin between the tensors of a file, see ggml_team_compute()
+    struct job_t { int n; const func_t & f; } job = { n, f };
+    if (ggml_cpu_run_on_team(omp_get_max_threads(), [](void * data, int ith, int nth) {
+            const job_t & job = *(const job_t *) data;
+            int tbegin, tend;
+            balance211(job.n, nth, ith, tbegin, tend);
+            job.f(tbegin, tend);
+        }, &job)) {
+        return;
+    }
     #pragma omp parallel
     {
         int nth = omp_get_num_threads();

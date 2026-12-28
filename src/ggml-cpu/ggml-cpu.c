@@ -197,6 +197,10 @@ static int sched_yield (void) {
 #include <sys/syscall.h>
 #if defined(SYS_futex)
 #define GGML_BARRIER_FUTEX // see ggml_barrier()
+#if defined(GGML_USE_OPENMP)
+#define GGML_CPU_TEAM // see ggml_team_compute()
+#include <fcntl.h>
+#endif
 #endif
 #endif
 #if defined(__FreeBSD__)
@@ -519,6 +523,8 @@ struct ggml_threadpool {
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
+    struct ggml_team * team;  // The threads are those of ggml_team_compute()
+    atomic_llong n_team;      // ... and this many go on, see ggml_team_shrink()
 
     enum ggml_status ec;
 };
@@ -3132,9 +3138,10 @@ struct ggml_cplan ggml_graph_plan(
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
 
-                        // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                        // Decode path: chunks of GGML_FA_KV_CHUNK cells, at most GGML_FA_KV_CHUNKS_MAX
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
-                        size_t n_chunks = n_tasks;
+                        const int64_t n_kv = node->src[1]->ne[1];
+                        size_t n_chunks = MIN((n_kv + GGML_FA_KV_CHUNK - 1)/GGML_FA_KV_CHUNK, GGML_FA_KV_CHUNKS_MAX);
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
@@ -3315,6 +3322,11 @@ static unsigned ggml_cpu_denormals_off(bool keep) { UNUSED(keep); return 0; }
 static void ggml_cpu_denormals_restore(unsigned csr) { UNUSED(csr); }
 #endif
 
+#if defined(GGML_CPU_TEAM)
+static void ggml_team_look(struct ggml_team * team, int n, int node_n);
+static int  ggml_team_size_after(struct ggml_team * team, int ith, int node_n, int n);
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3345,6 +3357,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     const unsigned fp_mode = ggml_cpu_denormals_off(ggml_cpu_keep_denormals || cplan->use_ref);
+
+#if defined(GGML_CPU_TEAM)
+    int n_computed = 0;
+#endif
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3391,7 +3407,24 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
+#if defined(GGML_CPU_TEAM)
+            if (tp->team && state->ith == 0 && ++n_computed % 16 == 0) {
+                ggml_team_look(tp->team, params.nth, node_n);
+            }
+#endif
             ggml_barrier(state->threadpool);
+#if defined(GGML_CPU_TEAM)
+            if (tp->team) {
+                const int n_team = ggml_team_size_after(tp->team, state->ith, node_n, params.nth);
+                if (state->ith >= n_team) {
+                    break;
+                }
+                if (n_team != params.nth) {
+                    params.nth = n_team;
+                    atomic_store_explicit(&tp->n_graph, n_team, memory_order_relaxed);
+                }
+            }
+#endif
         }
     }
 
@@ -3403,7 +3436,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    ggml_barrier(state->threadpool);
+    if (!state->threadpool->team) { // a team waits for its threads anyway
+        ggml_barrier(state->threadpool);
+    }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -3572,6 +3607,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
+        threadpool->team             = NULL;
+        threadpool->n_team           = 0;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
@@ -3628,6 +3665,371 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+#if defined(GGML_CPU_TEAM)
+// CrispASR patch (own threads) — MUST RE-APPLY after ggml bump.
+//
+// On a computer where other programs run too, OpenMP's threads cost a model a multiple of its time: between two graphs
+// they spin for milliseconds, which uses up their share of a core that another program wants as well, and then the
+// graph waits for them at every node. So on Linux ggml keeps threads of its own here, one team for each thread that
+// computes graphs. They wait actively for some microseconds, then sleep. And while one of them has to wait for a core,
+// the team computes with fewer: Linux counts that time for each thread. The number never falls below half of what the
+// caller asked for, and from time to time the team tries one more. Fewer: also within a graph, at a barrier.
+//
+// GGML_CPU_TEAM=0 leaves the threads to OpenMP, GGML_CPU_TEAM_ADAPT=0 always uses the number that was asked for. If the
+// environment places or limits OpenMP's threads or says how they wait, they are used as before. Read in ggml_cpu_init().
+static bool ggml_team_enabled = true;
+static bool ggml_team_adapts  = true;
+
+static void ggml_team_read_env(void) {
+    static const char * const openmp[] = {
+        "OMP_PROC_BIND", "OMP_PLACES", "OMP_WAIT_POLICY", "OMP_THREAD_LIMIT",
+        "GOMP_CPU_AFFINITY", "GOMP_SPINCOUNT", "KMP_AFFINITY", // not KMP_BLOCKTIME, which ggml_cpu_init() sets
+    };
+    const char * env = getenv("GGML_CPU_TEAM");
+    if (env != NULL && env[0] != '\0') {
+        ggml_team_enabled = atoi(env) != 0;
+    } else {
+        for (size_t i = 0; i < sizeof(openmp)/sizeof(openmp[0]); i++) {
+            const char * value = getenv(openmp[i]);
+            ggml_team_enabled = ggml_team_enabled && (value == NULL || value[0] == '\0');
+        }
+    }
+    env = getenv("GGML_CPU_TEAM_ADAPT");
+    ggml_team_adapts = env == NULL || env[0] == '\0' || atoi(env) != 0;
+}
+
+enum { GGML_TEAM_IDLE = 0, GGML_TEAM_RUN = 1, GGML_TEAM_STOP = 2 };
+
+#define GGML_TEAM_WINDOW_US 20000   // computing time after which the number of threads is looked at
+#define GGML_TEAM_HOLD_US   100000  // time until one more thread is tried, doubled each time that fails ...
+#define GGML_TEAM_HOLD_MAX  1600000 // ... up to this
+
+struct ggml_team_member {
+    GGML_CACHE_ALIGN atomic_int todo;   // futex, GGML_TEAM_*
+    atomic_int                  asleep; // the thread sleeps on todo, or is about to
+    atomic_int                  last;   // it leaves the graph after the barrier behind this node
+    int                         ith;
+    pthread_t                   thread;
+    struct ggml_team *          team;
+
+    int      fd;     // the thread's schedstat, -1 without
+    uint64_t waited; // nanoseconds it had work but no core, until the last look
+};
+
+struct ggml_team {
+    GGML_CACHE_ALIGN atomic_int n_busy; // futex, threads other than the caller that have not finished
+    atomic_int                  asleep; // the caller sleeps on n_busy, or is about to
+
+    struct ggml_threadpool * tp;   // of a graph
+    void                  (* job)(void * data, int ith, int nth);
+    void                   * data;
+    int                      nth;
+
+    int                       n_members;                   // threads in the team, the caller included
+    struct ggml_team_member * member[GGML_MAX_N_THREADS]; // [0] is the caller
+
+    // number of threads
+    int     n_asked;   // by the caller
+    int     limit;     // no more than this, n_members: no limit
+    int64_t t_mark_us; // start of the computing time that is not in window_us yet
+    int64_t window_us; // computing time since the last look
+    int64_t hold_us;
+    int64_t t_more_us; // when to raise the limit
+    bool    trying;    // it was raised for this window
+};
+
+static _Thread_local struct ggml_team * ggml_team_mine = NULL;
+static pthread_key_t  ggml_team_key;
+static pthread_once_t ggml_team_once = PTHREAD_ONCE_INIT;
+
+static void ggml_futex_wait(atomic_int * word, int value) {
+    // returns at once if the word has another value by now
+    syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, NULL, NULL, 0);
+}
+
+static void ggml_futex_wake(atomic_int * word) {
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+static void ggml_team_order(struct ggml_team_member * m, int todo) {
+    atomic_store_explicit(&m->todo, todo, memory_order_seq_cst);
+    if (atomic_load_explicit(&m->asleep, memory_order_seq_cst)) {
+        ggml_futex_wake(&m->todo);
+    }
+}
+
+// Of the calling thread; -1 without.
+static int ggml_team_open_schedstat(void) {
+    return ggml_team_adapts ? open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC) : -1;
+}
+
+static void * ggml_team_thread(void * data) {
+    struct ggml_team_member * m    = data;
+    struct ggml_team *        team = m->team;
+
+    ggml_set_in_graph(true);
+    m->fd = ggml_team_open_schedstat();
+
+    for (;;) {
+        int todo;
+        for (int n_spin = 0; (todo = atomic_load_explicit(&m->todo, memory_order_acquire)) == GGML_TEAM_IDLE; n_spin++) {
+            if (n_spin < GGML_BARRIER_SPIN) {
+                ggml_thread_cpu_relax();
+                continue;
+            }
+            atomic_store_explicit(&m->asleep, 1, memory_order_seq_cst);
+            ggml_futex_wait(&m->todo, GGML_TEAM_IDLE);
+            atomic_store_explicit(&m->asleep, 0, memory_order_relaxed);
+        }
+        if (todo == GGML_TEAM_STOP) {
+            return NULL;
+        }
+        atomic_store_explicit(&m->todo, GGML_TEAM_IDLE, memory_order_relaxed);
+
+        team->job(team->data, m->ith, team->nth);
+
+        if (atomic_fetch_sub_explicit(&team->n_busy, 1, memory_order_seq_cst) == 1 &&
+                atomic_load_explicit(&team->asleep, memory_order_seq_cst)) {
+            ggml_futex_wake(&team->n_busy);
+        }
+    }
+}
+
+static void ggml_team_free(void * data) {
+    struct ggml_team * team = data;
+    for (int i = 1; i < team->n_members; i++) {
+        ggml_team_order(team->member[i], GGML_TEAM_STOP);
+    }
+    for (int i = 0; i < team->n_members; i++) {
+        struct ggml_team_member * m = team->member[i];
+        if (i > 0) {
+            pthread_join(m->thread, NULL);
+        }
+        if (m->fd >= 0) {
+            close(m->fd);
+        }
+        ggml_aligned_free(m, sizeof(*m));
+    }
+    ggml_aligned_free(team, sizeof(*team));
+    ggml_team_mine = NULL;
+}
+
+// the threads do not exist in a child process
+static void ggml_team_forget(void) {
+    if (ggml_team_mine) {
+        ggml_team_mine = NULL;
+        pthread_setspecific(ggml_team_key, NULL);
+    }
+}
+
+static void ggml_team_init_once(void) {
+    if (pthread_key_create(&ggml_team_key, ggml_team_free) != 0 || pthread_atfork(NULL, NULL, ggml_team_forget) != 0) {
+        ggml_team_enabled = false;
+    }
+}
+
+static struct ggml_team_member * ggml_team_add(struct ggml_team * team) {
+    struct ggml_team_member * m = ggml_aligned_malloc(sizeof(*m));
+    if (m == NULL) {
+        return NULL;
+    }
+    memset(m, 0, sizeof(*m));
+    m->team = team;
+    m->ith  = team->n_members;
+    m->fd   = m->ith == 0 ? ggml_team_open_schedstat() : -1;
+    if (m->ith > 0 && pthread_create(&m->thread, NULL, ggml_team_thread, m) != 0) {
+        ggml_aligned_free(m, sizeof(*m));
+        return NULL;
+    }
+    team->member[team->n_members++] = m;
+    return m;
+}
+
+// The team of the calling thread with n threads, or as many as there are. NULL: use OpenMP.
+static struct ggml_team * ggml_team_get(int n) {
+    pthread_once(&ggml_team_once, ggml_team_init_once);
+    if (!ggml_team_enabled) {
+        return NULL;
+    }
+    struct ggml_team * team = ggml_team_mine;
+    if (team == NULL) {
+        team = ggml_aligned_malloc(sizeof(*team));
+        if (team == NULL) {
+            return NULL;
+        }
+        memset(team, 0, sizeof(*team));
+        if (ggml_team_add(team) == NULL || pthread_setspecific(ggml_team_key, team) != 0) {
+            ggml_team_free(team);
+            return NULL;
+        }
+        ggml_team_mine = team;
+    }
+    while (team->n_members < n && ggml_team_add(team) != NULL) {
+        team->limit = team->n_members;
+    }
+    return team;
+}
+
+// Nanoseconds a thread was ready to run but had no core. false: the system does not say.
+static bool ggml_team_waited(struct ggml_team_member * m, uint64_t * ns) {
+    char buf[96];
+    const ssize_t n = m->fd < 0 ? -1 : pread(m->fd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = '\0';
+    unsigned long long ran, waited;
+    if (sscanf(buf, "%llu %llu", &ran, &waited) != 2) {
+        return false;
+    }
+    *ns = waited;
+    return true;
+}
+
+// From the barrier behind node_n on, one thread less. Called by thread 0 before it enters that barrier, when others can
+// still be on their way out of the one before: so the number comes with its node. The threads that stay have read it
+// before the next one is written, as thread 0 needs them at every barrier in between. The one that leaves may read it
+// later, so it has a value of its own.
+static void ggml_team_shrink(struct ggml_team * team, int n, int node_n) {
+    atomic_store_explicit(&team->member[n - 1]->last, node_n, memory_order_relaxed);
+    atomic_store_explicit(&team->tp->n_team, (long long) node_n * GGML_MAX_N_THREADS * 2 + (n - 1), memory_order_relaxed);
+}
+
+// Threads that go on after the barrier behind node_n, of n before it. For the one that leaves: a number up to ith.
+static int ggml_team_size_after(struct ggml_team * team, int ith, int node_n, int n) {
+    if (atomic_load_explicit(&team->member[ith]->last, memory_order_relaxed) <= node_n) {
+        return ith;
+    }
+    const long long n_team = atomic_load_explicit(&team->tp->n_team, memory_order_relaxed);
+    return n_team / (GGML_MAX_N_THREADS * 2) <= node_n ? (int) (n_team % (GGML_MAX_N_THREADS * 2)) : n;
+}
+
+// Called by thread 0 while n threads compute: before the barrier behind node_n, or after the graph (-1).
+static void ggml_team_look(struct ggml_team * team, int n, int node_n) {
+    if (!ggml_team_adapts) {
+        return;
+    }
+    const int64_t now_us = ggml_time_us();
+    team->window_us += now_us - team->t_mark_us;
+    team->t_mark_us  = now_us;
+    if (team->window_us < GGML_TEAM_WINDOW_US) {
+        return;
+    }
+    uint64_t waited = 0;
+    for (int i = 0; i < n; i++) {
+        struct ggml_team_member * m = team->member[i];
+        uint64_t total;
+        if (ggml_team_waited(m, &total)) {
+            waited   += total - m->waited;
+            m->waited = total;
+        }
+    }
+    const bool short_of_cores = waited / 1000 > (uint64_t) team->window_us / 5;
+    team->window_us = 0;
+
+    if (short_of_cores) {
+        team->hold_us   = team->trying ? MIN(2*team->hold_us, GGML_TEAM_HOLD_MAX) : GGML_TEAM_HOLD_US;
+        team->t_more_us = now_us + team->hold_us;
+        team->limit     = MAX(n - 1, (team->n_asked + 1)/2);
+        team->trying    = false;
+        if (node_n >= 0 && team->limit < n) {
+            ggml_team_shrink(team, n, node_n);
+        }
+    } else if (n < team->n_asked) {
+        // the limit holds: raise it when it is time, and again at once if the last raise did no harm
+        if (team->trying || now_us >= team->t_more_us) {
+            team->limit  = n + 1;
+            team->trying = true;
+        }
+    } else {
+        team->trying = false;
+    }
+}
+
+// Number of threads for a job that may have n_asked, the caller included.
+static int ggml_team_size(const struct ggml_team * team, int n_asked) {
+    return MIN(n_asked, MAX(team->limit, (n_asked + 1)/2));
+}
+
+// job(data, ith, n) on n threads, the caller is ith 0. Returns when all are done.
+static void ggml_team_run(struct ggml_team * team, int n, void (*job)(void *, int, int), void * data) {
+    team->job       = job;
+    team->data      = data;
+    team->nth       = n;
+    team->t_mark_us = ggml_time_us();
+    atomic_store_explicit(&team->n_busy, n - 1, memory_order_relaxed);
+
+    for (int i = 1; i < n; i++) {
+        ggml_team_order(team->member[i], GGML_TEAM_RUN);
+    }
+
+    ggml_set_in_graph(true);
+    job(data, 0, n);
+    ggml_set_in_graph(false);
+
+    int busy;
+    for (int n_spin = 0; (busy = atomic_load_explicit(&team->n_busy, memory_order_acquire)) != 0; n_spin++) {
+        if (n_spin < GGML_BARRIER_SPIN) {
+            ggml_thread_cpu_relax();
+            continue;
+        }
+        atomic_store_explicit(&team->asleep, 1, memory_order_seq_cst);
+        // compared again: the last thread may have finished before it could see that this one sleeps
+        busy = atomic_load_explicit(&team->n_busy, memory_order_seq_cst);
+        if (busy != 0) {
+            ggml_futex_wait(&team->n_busy, busy);
+        }
+        atomic_store_explicit(&team->asleep, 0, memory_order_relaxed);
+    }
+}
+
+static void ggml_team_graph_job(void * data, int ith, int nth) {
+    struct ggml_threadpool * tp = data;
+    ggml_graph_compute_thread(&tp->workers[ith]);
+    UNUSED(nth); // the graph has it, and can lower it
+}
+
+// Computes the graph of tp with up to n_asked threads.
+static void ggml_team_compute(struct ggml_team * team, struct ggml_threadpool * tp, int n_asked) {
+    n_asked = MIN(n_asked, team->n_members);
+    const int n = ggml_team_size(team, n_asked);
+
+    tp->team      = team;
+    team->tp      = tp;
+    team->n_asked = n_asked;
+    atomic_store_explicit(&tp->n_graph, n, memory_order_relaxed);
+    atomic_store_explicit(&tp->n_team, n, memory_order_relaxed); // since node 0
+    for (int i = 0; i < n; i++) {
+        atomic_store_explicit(&team->member[i]->last, INT_MAX, memory_order_relaxed);
+    }
+
+    ggml_team_run(team, n, ggml_team_graph_job, tp);
+    ggml_team_look(team, (int) (atomic_load_explicit(&tp->n_team, memory_order_relaxed) % (GGML_MAX_N_THREADS * 2)), -1);
+}
+
+#endif // GGML_CPU_TEAM
+
+bool ggml_cpu_run_on_team(int n_threads, void (*job)(void * data, int ith, int nth), void * data) {
+#if defined(GGML_CPU_TEAM)
+    n_threads = MIN(n_threads, GGML_MAX_N_THREADS);
+    struct ggml_team * team = n_threads > 1 && !ggml_in_graph() ? ggml_team_get(n_threads) : NULL;
+    if (team == NULL) {
+        return false;
+    }
+    n_threads     = MIN(n_threads, team->n_members);
+    team->n_asked = n_threads;
+    const int n   = ggml_team_size(team, n_threads);
+    ggml_team_run(team, n, job, data);
+    ggml_team_look(team, n, -1);
+    return true;
+#else
+    UNUSED(n_threads);
+    UNUSED(job);
+    UNUSED(data);
+    return false;
+#endif
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
 
@@ -3657,7 +4059,23 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 
 #ifdef GGML_USE_OPENMP
-    if (n_threads > 1) {
+    bool done = false;
+    // a graph inside of an operation of another one gets one thread, as OpenMP does it
+    if (ggml_in_graph()) {
+        n_threads = 1;
+    }
+#if defined(GGML_CPU_TEAM)
+    if (n_threads > 1 && disposable_threadpool && !ggml_is_numa()) {
+        struct ggml_team * team = ggml_team_get(n_threads);
+        if (team != NULL) {
+            ggml_team_compute(team, threadpool, n_threads);
+            done = true;
+        }
+    }
+#endif
+    if (done) {
+        // by the team
+    } else if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
             // update the number of threads from the actual number of threads that we got from OpenMP
@@ -4214,6 +4632,9 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DENORMALS");
             ggml_cpu_keep_denormals = env != NULL && atoi(env) != 0;
         }
+#if defined(GGML_CPU_TEAM)
+        ggml_team_read_env();
+#endif
         {
             const char * env = getenv("GGML_CPU_TINY_OP_MAX");
             if (env != NULL) {

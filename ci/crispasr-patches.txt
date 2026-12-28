@@ -240,3 +240,17 @@
 # Upstream computes with them, at over a hundred cycles each. tests/test-cpu-denormals.c.
 1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (denormals)
 1	src/ggml-cpu/ggml-cpu.c	ggml_cpu_denormals_restore(fp_mode);
+
+# --- CPU: ggml's own threads on Linux -----------------------------------------
+# Upstream leaves graphs to OpenMP, whose threads spin between graphs and compute with a fixed number.
+# With a core taken by another program that costs up to four times the time. tests/test-cpu-team.cpp.
+1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (own threads)
+1	src/ggml-cpu/ggml-cpu.c	ggml_team_compute(team, threadpool, n_threads);
+1	src/ggml-cpu/ggml-cpu.c	ggml_team_size_after(tp->team, state->ith, node_n, params.nth);
+1	src/ggml-cpu/amx/common.h	ggml_cpu_run_on_team(omp_get_max_threads()
+1	src/ggml-threading.h	GGML_API bool ggml_in_graph(void);
+
+# --- CPU: attention of one query row in chunks of a fixed size ----------------
+# Upstream makes one chunk per thread, so the result depends on the number of threads. tests/test-cpu-team.cpp.
+1	src/ggml-cpu/ops.cpp	CrispASR patch (attention chunks)
+1	src/ggml-cpu/ggml-cpu.c	GGML_FA_KV_CHUNKS_MAX);
