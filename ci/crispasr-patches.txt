@@ -153,6 +153,10 @@
 2	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (tinyBLAS leftover rows)
 3	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (q8_0/q4_0 panels)
 1	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (sgemm variants)
+1	include/ggml.h	GGML_HINT_CPU_AVX512_Q8_FALLBACK
+1	src/ggml-cpu/ggml-cpu.c	CrispASR patch (scoped Q8 sgemm fallback)
+1	src/ggml-cpu/llamafile/sgemm.cpp	CrispASR patch (scoped Q8 sgemm fallback)
+1	src/ggml-cpu/llamafile/sgemm.h	llamafile_sgemm_uses_avx512vnni
 1	src/ggml-cpu/CMakeLists.txt	ggml-cpu/llamafile/sgemm-avx512vnni.cpp
 2	src/ggml-cpu/tiled/tiled.cpp	CrispASR patch (tiled variants)
 1	src/ggml-cpu/tiled/tiled-kernel.cpp	CrispASR patch (tiled AVX-VNNI)

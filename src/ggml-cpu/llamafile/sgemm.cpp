@@ -4663,6 +4663,20 @@ class tinyBLAS_PPC {
  * @param Ctype is GGML data type of `C`
  * @return true if this function was able to service the matmul request
  */
+// CrispASR patch (scoped Q8 sgemm fallback) — MUST RE-APPLY after ggml bump.
+// Defined in the base translation unit, not in each runtime variant.
+#if !defined(GGML_REPACK_X86_VARIANT)
+bool llamafile_sgemm_uses_avx512vnni(void) {
+#if defined(GGML_REPACK_X86_VARIANTS)
+    return ggml_repack_x86_level() == 2;
+#elif defined(__AVX512VNNI__)
+    return true;
+#else
+    return false;
+#endif
+}
+#endif
+
 bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
                      const void *A, int64_t lda, const void *B, int64_t ldb, void *C,
                      int64_t ldc, int Atype, int Btype, int Ctype) {

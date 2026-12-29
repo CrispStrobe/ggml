@@ -283,6 +283,9 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        // Plain Q8_0 CPU matmul: avoid AVX512-VNNI llamafile accumulation.
+        // Packed/tiled kernels and other backends are unchanged.
+        GGML_HINT_CPU_AVX512_Q8_FALLBACK = 2,
     };
 
     // model file types
